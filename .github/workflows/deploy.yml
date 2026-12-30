@@ -54,7 +54,7 @@ permissions:
 jobs:
   homelab:
     name: homelab
-    uses: Skarian/homelab/.github/workflows/deploy.yml@f1309ad5b374bab6f044c5c38a04da5c9ad8bb49
+    uses: Skarian/homelab/.github/workflows/deploy.yml@4d1d84d8e9e33e241d58d8ec4574a2f03b8d5a02
     if: ${{ github.event_name != 'push' || vars.LAB_ENABLED == 'true' || vars.LAB_TUNNELS == 'true' || vars.LAB_TUNNELS == 'plan' }}
     with:
       check_dispatch: ${{ inputs.check_dispatch || false }}
