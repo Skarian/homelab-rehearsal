@@ -1,0 +1,17 @@
+name: Machine size probe
+on:
+  push:
+    branches: [probe-size]
+permissions: {}
+jobs:
+  size:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - run: |
+          nproc; lscpu | grep -iE 'model name|virtual'
+          free -m; df -h / /mnt; swapon --show
+          ls -l /dev/kvm; cat /sys/module/kvm_{intel,amd}/parameters/nested 2>/dev/null || true
+          sudo dd if=/dev/zero of=/mnt/t bs=1M count=3000 oflag=direct 2>&1 | tail -1 || true
+          time sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift
+          df -h / /mnt
