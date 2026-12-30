@@ -1,0 +1,65 @@
+name: Whole lab
+
+# One lab from the USB installer to restored backups, with every feature on and
+# the management, backup and workload VMs on one Proxmox host.
+on:
+  workflow_dispatch:
+  push:
+    branches: [full-lab]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: full-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lab:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      FULL_PLATFORM: "1"
+      FULL_WORK: /home/runner/full/lab
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd
+        with:
+          terraform_version: 1.14.0
+          terraform_wrapper: false
+      - name: Install QEMU and the network tools
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
+            sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 ovmf socat fdisk acl dnsmasq-base xorriso python3-nacl
+          nproc; free -m; df -h /
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24
+      - name: Install the locked packages
+        run: |
+          # The lab gives each command a fixed PATH.
+          sudo ln -sf "$(command -v node)" /usr/local/bin/node
+          npm ci --prefix cli
+          npm ci --prefix enroll
+      - name: Run the whole lab
+        run: bash tests/full/run.sh
+      - name: Copy the logs without credentials
+        if: always()
+        run: |
+          bash tests/full/run.sh logs "$RUNNER_TEMP/lab"
+          column -ts $'\t' "$RUNNER_TEMP/lab/results.tsv" || true
+          grep HARNESS "$RUNNER_TEMP/lab/lab.log" | head -20 || true
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: whole-lab
+          path: ${{ runner.temp }}/lab
+          if-no-files-found: ignore
+          retention-days: 14
