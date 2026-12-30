@@ -1,0 +1,38 @@
+name: Backup rehearsal
+run-name: ${{ inputs.receipt && format('Backup rehearsal {0}', inputs.receipt) || '' }}
+on:
+  workflow_dispatch:
+    inputs:
+      receipt:
+        description: Public attempt ID from homelab preflight
+        type: string
+      drive:
+        description: Repeat against a disposable Google Drive directory on main
+        type: boolean
+        default: false
+      native:
+        description: Restore a running Debian guest onto a second Proxmox host
+        type: boolean
+        default: false
+      retry_cleanup:
+        description: Only retry cleanup for a completed backup rehearsal run ID
+        type: string
+      command:
+        description: Public ID of the homelab command that started this run
+        type: string
+        default: ""
+permissions:
+  contents: read
+  actions: read
+jobs:
+  homelab:
+    name: homelab
+    uses: Skarian/homelab/.github/workflows/backup-test.yml@f1309ad5b374bab6f044c5c38a04da5c9ad8bb49
+    with:
+      receipt: ${{ inputs.receipt }}
+      drive: ${{ inputs.drive }}
+      native: ${{ inputs.native }}
+      retry_cleanup: ${{ inputs.retry_cleanup }}
+      command: ${{ inputs.command }}
+    secrets:
+      OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}

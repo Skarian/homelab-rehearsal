@@ -1,0 +1,18 @@
+name: Live capacity
+on:
+  workflow_run:
+    workflows:
+      - VM proposal
+    types:
+      - completed
+permissions:
+  contents: read
+  actions: read
+  id-token: write
+  statuses: write
+jobs:
+  homelab:
+    name: homelab
+    uses: Skarian/homelab/.github/workflows/capacity.yml@f1309ad5b374bab6f044c5c38a04da5c9ad8bb49
+    secrets:
+      OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}

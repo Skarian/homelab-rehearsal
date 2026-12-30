@@ -1,0 +1,71 @@
+name: Deploy
+run-name: ${{ inputs.check_dispatch && 'Enrollment dispatch check' || inputs.credential_rotation && format('Credential rollout {0}', inputs.receipt) || inputs.activate_revision && format('First deployment {0}', inputs.reason) || inputs.live_test && inputs.receipt && format('Live trial {0}', inputs.receipt) || startsWith(inputs.reason, 'enrolled ') && format('Enrollment deployment {0}', inputs.reason) || '' }}
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "**/*.md"
+  workflow_dispatch:
+    inputs:
+      check_dispatch:
+        description: Test the enrollment Worker's permission to start this workflow. Skip every job.
+        type: boolean
+        default: false
+      tunnels_only:
+        description: Run only the Cloudflare tunnel job in the configured plan or apply mode
+        type: boolean
+        default: false
+      backup_setup:
+        description: Verify VM backups, initialize empty storage once or reattach after fencing the old server
+        type: choice
+        options:
+          - verify
+          - initialize
+          - recover-fenced
+        default: verify
+      live_test:
+        description: Boot a disposable Proxmox host against real providers
+        type: boolean
+        default: false
+      trial:
+        description: Disposable host run ID and attempt (set by the enrollment Worker)
+        type: string
+      reason:
+        description: Why this deployment was requested
+        required: false
+      activate_revision:
+        description: Exact first-install commit approved through homelab activate
+        type: string
+      credential_rotation:
+        description: Pending owner request ID from homelab credentials rotate
+        type: string
+      receipt:
+        description: Public attempt ID from homelab credentials rotate or preflight
+        type: string
+      command:
+        description: Public ID of the homelab command that started this run
+        type: string
+        default: ""
+permissions:
+  contents: read
+  actions: write
+  id-token: write
+jobs:
+  homelab:
+    name: homelab
+    uses: Skarian/homelab/.github/workflows/deploy.yml@f1309ad5b374bab6f044c5c38a04da5c9ad8bb49
+    if: ${{ github.event_name != 'push' || vars.LAB_ENABLED == 'true' || vars.LAB_TUNNELS == 'true' || vars.LAB_TUNNELS == 'plan' }}
+    with:
+      check_dispatch: ${{ inputs.check_dispatch || false }}
+      tunnels_only: ${{ inputs.tunnels_only || false }}
+      backup_setup: ${{ inputs.backup_setup || 'verify' }}
+      live_test: ${{ inputs.live_test || false }}
+      trial: ${{ inputs.trial || '' }}
+      reason: ${{ inputs.reason || '' }}
+      activate_revision: ${{ inputs.activate_revision || '' }}
+      credential_rotation: ${{ inputs.credential_rotation || '' }}
+      receipt: ${{ inputs.receipt || '' }}
+      command: ${{ inputs.command || '' }}
+    secrets:
+      OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}

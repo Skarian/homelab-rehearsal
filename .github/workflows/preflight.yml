@@ -1,0 +1,28 @@
+name: Enrollment preflight
+run-name: ${{ inputs.receipt && format('Enrollment preflight {0}', inputs.receipt) || '' }}
+on:
+  workflow_dispatch:
+    inputs:
+      receipt:
+        description: Public attempt ID from homelab preflight
+        type: string
+      check_recovery:
+        description: Also create or reuse two test Logins in the approved recovery vault
+        type: boolean
+        default: false
+      command:
+        description: Public ID of the homelab command that started this run
+        type: string
+        default: ""
+permissions:
+  contents: read
+jobs:
+  homelab:
+    name: homelab
+    uses: Skarian/homelab/.github/workflows/preflight.yml@f1309ad5b374bab6f044c5c38a04da5c9ad8bb49
+    with:
+      receipt: ${{ inputs.receipt }}
+      check_recovery: ${{ inputs.check_recovery }}
+      command: ${{ inputs.command }}
+    secrets:
+      OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}

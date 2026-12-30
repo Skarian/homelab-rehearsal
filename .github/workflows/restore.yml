@@ -1,0 +1,24 @@
+name: Restore an isolated VM
+on:
+  workflow_dispatch:
+    inputs:
+      request:
+        description: Opaque single-use request ID from homelab backup restore --prepare
+        required: true
+        type: string
+      command:
+        description: Public ID of the homelab command that started this run
+        type: string
+        default: ""
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  homelab:
+    name: homelab
+    uses: Skarian/homelab/.github/workflows/restore.yml@f1309ad5b374bab6f044c5c38a04da5c9ad8bb49
+    with:
+      request: ${{ inputs.request }}
+      command: ${{ inputs.command }}
+    secrets:
+      OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}

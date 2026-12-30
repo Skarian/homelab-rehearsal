@@ -1,0 +1,43 @@
+name: Requested power action
+on:
+  workflow_dispatch:
+    inputs:
+      node:
+        description: Enrolled host key
+        required: true
+      generation:
+        description: Verified generation
+        required: true
+      target:
+        description: VM ID or host
+        required: true
+      action:
+        type: choice
+        options:
+          - start
+          - shutdown
+          - reboot
+        required: true
+      confirm:
+        description: Fresh inventory confirmation from the homelab CLI
+        required: true
+      command:
+        description: Public ID of the homelab command that started this run
+        type: string
+        default: ""
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  homelab:
+    name: homelab
+    uses: Skarian/homelab/.github/workflows/power.yml@f1309ad5b374bab6f044c5c38a04da5c9ad8bb49
+    with:
+      node: ${{ inputs.node }}
+      generation: ${{ inputs.generation }}
+      target: ${{ inputs.target }}
+      action: ${{ inputs.action }}
+      confirm: ${{ inputs.confirm }}
+      command: ${{ inputs.command }}
+    secrets:
+      OP_SERVICE_ACCOUNT_TOKEN: ${{ secrets.OP_SERVICE_ACCOUNT_TOKEN }}
