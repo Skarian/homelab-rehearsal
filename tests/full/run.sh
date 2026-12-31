@@ -22,7 +22,6 @@ domain=example.test host=node01 lan=10.99.0
 export FULL_PLATFORM=${FULL_PLATFORM:+1}
 NET_INSTALL=${NET_INSTALL:-}
 export FULL_NAMES='api.github.com api.cloudflare.com api.tailscale.com tailscale.com controlplane.tailscale.com acme-v02.api.letsencrypt.org www.googleapis.com oauth2.googleapis.com'
-passphrase=disposable-test-passphrase
 trap 'echo "FAILED line $LINENO: $BASH_COMMAND" >&2' ERR
 
 say() { printf '\n== %s %s\n' "$(date -u +%T)" "$*"; usage; }
@@ -325,7 +324,7 @@ prepare() {
   echo "nameserver $lan.1" > "$work/resolv.conf"
   cp /etc/hosts "$work/hosts.base"; cp /etc/hosts "$work/hosts"
   ssh-keygen -q -t ed25519 -N '' -C runner -f "$work/runner-key"
-  ssh-keygen -q -t ed25519 -N $passphrase -C recovery -f "$work/owner/.ssh/homelab-recovery"
+  ssh-keygen -q -t ed25519 -N '' -C '' -f "$work/recovery-key"
   ssh-keygen -q -t ed25519 -N '' -C '' -f "$work/owner/.ssh/id_ed25519"
   install -m 755 tests/full/provider.mjs "$work/bin/provider"
   for tool in op cf tailscale; do ln -s ../../bin/provider "$work/owner/bin/$tool"; done
@@ -361,7 +360,7 @@ activate() {
   owner "host add $host" 'Check GitHub for this host?' y 'Open this pull request on GitHub?' y
   follow "$(lab merge 1)" skipped
   git -C "$work/config" pull -q
-  owner preflight "${reads[@]}" 'Do you have access on both devices' y 'Recovery key' '\r' 'Enter passphrase' "$passphrase\\r"
+  owner preflight "${reads[@]}" 'Do you have access on both devices' y
   owner activate "${reads[@]}" 'Publish the service and enable deployments once verified?' y
   homelab enrollment status --allow-providers --allow-vaults
 }
@@ -370,7 +369,7 @@ qemu() {
   local cpu=host
   # Guests of an Intel VM on Hyper-V with a kernel after 6.12 can stop when their timer
   # interrupt never arrives: https://github.com/NixOS/nixpkgs/issues/571838
-  if grep -q GenuineIntel /proc/cpuinfo && [[ $(systemd-detect-virt || :) == microsoft ]]; then cpu+=,-kvmclock,-tsc-deadline; fi
+  if grep -q GenuineIntel /proc/cpuinfo && [[ $(systemd-detect-virt || :) == microsoft ]]; then cpu+=${FULL_CPU-,-kvmclock,-tsc-deadline}; fi
   echo "Host CPU: $cpu"; grep -m2 -E '^(model name|flags)' /proc/cpuinfo
   # Deployment itself refuses to overcommit the host.
   qemu-system-x86_64 -machine q35,accel=kvm,smm=on -cpu "$cpu" -display none \
@@ -481,7 +480,25 @@ vm() {
   sed -n '/^```hcl$/,/^```$/ {/^```/d; p}' images/README.md |
     sed "s|ssh-ed25519 REPLACE_WITH_OWNER_PUBLIC_KEY|$(cut -d' ' -f1,2 "$work/owner/.ssh/id_ed25519.pub")|" > "$work/config/terraform/hosts/$host.tf"
   commit 'Add the experiments VM'
-  follow "$run"
+  follow "$run" || { frozen 100; return 1; }
+}
+# Show why a guest does not answer: halted with a lost timer, or busy.
+frozen() {
+  say "VM $1 stopped answering: its CPU state, three times"
+  onhost "cat /sys/devices/system/clocksource/clocksource0/current_clocksource; grep -H . /sys/module/kvm_intel/parameters/{preemption_timer,enable_apicv} 2>/dev/null
+    qm status $1 --verbose | grep -E '^(cpu|mem|status|uptime)'
+    for _ in 1 2 3; do printf 'info registers\ninfo lapic\n' | timeout 20 qm monitor $1 | grep -aE 'RIP|HLT|LVTT|Timer|IRR|ISR|CPU#'; top -bn1 | grep -E 'kvm|Cpu' | head -4; sleep 5; done" || :
+}
+# A guest can answer at first and freeze minutes later.
+steady() {
+  local end=$((SECONDS + 420)) misses=0
+  say 'Ask the guest agent every five seconds for seven minutes'
+  while (( SECONDS < end )); do
+    if onhost "timeout 30 qm guest cmd 100 ping" >/dev/null 2>&1; then misses=0; else misses=$((misses + 1)); fi
+    (( misses < 4 )) || { frozen 100; return 1; }
+    sleep 5
+  done
+  echo 'The guest kept answering'
 }
 guest() {
   local ip id
@@ -493,9 +510,7 @@ guest() {
   read -r _ id ip < <(onhost homelab-ip experiments --with-id | tr '\t' ' ')
   echo "VM $id at $ip"
   if ! onhost timeout 1200 qm guest exec "$id" --timeout 900 -- cloud-init status --wait --long > "$work/cloud-init"; then
-    say 'The guest stopped answering: its CPU state, twice'
-    onhost "cat /sys/devices/system/clocksource/clocksource0/current_clocksource; qm status $id --verbose | grep -E 'cpu|mem|status|uptime'
-      for _ in 1 2; do echo 'info registers' | timeout 20 qm monitor $id | grep -E 'RIP|HLT|CR3'; sleep 5; done" || :
+    frozen "$id"
     return 1
   fi
   jq -r '."out-data"' "$work/cloud-init" | head -3

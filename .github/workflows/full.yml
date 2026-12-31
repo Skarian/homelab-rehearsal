@@ -16,24 +16,42 @@ concurrency:
 
 jobs:
   lab:
+    name: lab (${{ matrix.variant.name }}-${{ matrix.copy }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 350
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        lane: [1, 2]
+        copy: [1, 2, 3, 4, 5, 6, 7, 8]
+        variant:
+          - {name: plain, cpu: ""}
+          - {name: l1-nopreempt, cpu: "", module: preemption_timer=0 enable_apicv=0}
     env:
       FULL_PLATFORM: "1"
       FULL_WORK: /home/runner/full/lab
+      FULL_CPU: ${{ matrix.variant.cpu }}
+      KVM_OPTIONS: ${{ matrix.variant.module }}
     steps:
+      - name: Stop here unless this machine has an Intel processor
+        run: |
+          grep -m1 'model name' /proc/cpuinfo
+          if grep -q GenuineIntel /proc/cpuinfo; then echo INTEL=1 >> "$GITHUB_ENV"; else echo 'NOT INTEL, nothing tested'; fi
+          if [[ -n $KVM_OPTIONS ]] && grep -q GenuineIntel /proc/cpuinfo; then
+            sudo modprobe -r kvm_intel
+            sudo modprobe kvm_intel $KVM_OPTIONS
+          fi
+          grep -H . /sys/module/kvm_intel/parameters/{nested,preemption_timer,enable_apicv} || true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: env.INTEL
         with:
           persist-credentials: false
       - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd
+        if: env.INTEL
         with:
           terraform_version: 1.14.0
           terraform_wrapper: false
       - name: Install QEMU and the network tools
+        if: env.INTEL
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
             sudo tee /etc/udev/rules.d/99-kvm.rules
@@ -43,27 +61,30 @@ jobs:
           sudo apt-get install -y qemu-system-x86 ovmf socat fdisk acl dnsmasq-base xorriso python3-nacl
           lscpu | grep -E 'Model name|Virtualization|Hypervisor'; uname -r; nproc; free -m; df -h /
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        if: env.INTEL
         with:
           node-version: 24
       - name: Install the locked packages
+        if: env.INTEL
         run: |
           # The lab gives each command a fixed PATH.
           sudo ln -sf "$(command -v node)" /usr/local/bin/node
           npm ci --prefix cli
           npm ci --prefix enroll
       - name: Run the whole lab
-        run: bash tests/full/run.sh
+        if: env.INTEL
+        run: bash tests/full/run.sh prepare activate boot vm guest steady
       - name: Copy the logs without credentials
-        if: always()
+        if: always() && env.INTEL
         run: |
           bash tests/full/run.sh logs "$RUNNER_TEMP/lab"
           column -ts $'\t' "$RUNNER_TEMP/lab/results.tsv" || true
           grep HARNESS "$RUNNER_TEMP/lab/lab.log" | head -20 || true
       - name: Keep the logs
-        if: always()
+        if: always() && env.INTEL
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: whole-lab-${{ matrix.lane }}
+          name: whole-lab-${{ matrix.variant.name }}-${{ matrix.copy }}
           path: ${{ runner.temp }}/lab
           if-no-files-found: ignore
           retention-days: 14
