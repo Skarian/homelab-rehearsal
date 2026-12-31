@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [1, 2, 3, 4]
+        lane: [1, 2, 3, 4, 5, 6]
     env:
       FULL_PLATFORM: "1"
       FULL_WORK: /home/runner/full/lab
@@ -29,11 +29,16 @@ jobs:
       # No guest VM started on one of these machines has ever come up: it spins or idles
       # without answering.
       # This fails the lane: nothing was tested.
-      - name: Stop on an Intel machine under Hyper-V
+      - name: Stop on a machine that cannot run the nested guests
         run: |
           lscpu | grep -E 'Model name|Hypervisor'
           if grep -q GenuineIntel /proc/cpuinfo && [[ $(systemd-detect-virt || :) == microsoft ]]; then
             echo '::error::UNSUITABLE MACHINE: guest VMs freeze on Intel under Hyper-V. Nothing was tested.'
+            exit 1
+          fi
+          # An early lane passed after two hours. The last two failed: Ansible timed out after 62 seconds waiting for sudo in the backup VM.
+          if grep -q 'EPYC 7763' /proc/cpuinfo; then
+            echo '::error::UNSUITABLE MACHINE: nested guests are too slow on this processor. Nothing was tested.'
             exit 1
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1

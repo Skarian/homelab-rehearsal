@@ -678,8 +678,10 @@ trusted() {
   # A new platform VM gets its first certificate during the Deploy that creates it.
   answers "$id" 1500
   echo "Trust the test certificate authorities in the $role VM"
-  onhost qm guest exec "$id" --timeout 300 --pass-stdin 1 -- bash < "$work/trust.sh" | jq -e '.exitcode == 0'
+  # The guest agent can answer once and then restart with the VM.
+  await 900 "the $role VM to accept the certificate authorities" trust "$id"
 }
+trust() { onhost qm guest exec "$1" --timeout 300 --pass-stdin 1 -- bash < "$work/trust.sh" | jq -e '.exitcode == 0'; }
 # Place a VM through the CLI's pull request, then run the same command again.
 feature() {
   local name=$1 id=$2 role=$3 trust
