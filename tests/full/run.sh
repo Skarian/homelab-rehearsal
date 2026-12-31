@@ -264,6 +264,8 @@ for rows in state.get("items", {}).values():
     for item in rows.values():
         values.update(f["value"] for f in item.get("fields", []) if f.get("type") == "CONCEALED" and len(str(f.get("value", ""))) > 7)
 wanted = [*work.glob("*.log"), *work.glob("cli/*"), *work.glob("runs/**/*"), *work.glob("vm/serial"), *work.glob("vm/*.log"),
+          # The full output of a failed Deploy is only in the private bucket.
+          *work.glob("r2/homelab-recovery/diagnostics/**/*"),
           *(work / n for n in ("results.tsv", "network.tsv", "checks.tsv", "usage", "revision", "names"))]
 for path in wanted:
     if not path.is_file():

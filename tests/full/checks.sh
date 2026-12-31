@@ -3,6 +3,7 @@
 #   ... dashboards vmbackup saved lostjob acmekeys   with `faults` before dashboards
 #   ... guest fill monitoring alerting dashboards vmbackup overlap saved
 #   ... dashboards management slowboot
+#   ... dashboards vmbackup saved toobig
 fact() { printf '%s\t%s\n' "$(date -u +%T)" "$*" | tee -a "$work/checks.tsv"; }
 active() { inside homelab status --json | jq -r '.data.active[]'; }
 
@@ -148,4 +149,108 @@ slowboot() {
     answers 100 900
     powerlog 100 2
   done
+}
+
+# Ask for a restore that the host must refuse, and look at everything it leaves behind.
+#   refusal ID 'public message'
+refusal() {
+  local id=$1 message=$2 number request public left
+  homelab backup restore experiments --source $host --snapshot "$snapshot" --to $host --storage local-lvm --id "$id" --prepare --yes
+  request=$(grep -oE '[a-f0-9]{32}$' "$(latest)")
+  owner "backup approve $request" 'Approve and start this isolated restore now?' y
+  number=$(last_run)
+  follow "$number" failure
+  # The lab also prints the private reason. The line for the public starts with the action.
+  public=$(cat "$work/runs/$number"/*/*'recover a disconnected copy'*.txt | grep '^Recover VM failed')
+  echo "Public message: $public"
+  grep -qF "$message" <<<"$public"
+  if grep -E 'Short by|vCPU\(s\)|bytes' <<<"$public"; then echo 'The public message shows the size of the shortage' >&2; return 1; fi
+  homelab backup history
+  awk -v run="$number" '$NF == run && / restore / && / refused / {found = 1} END {exit !found}' "$(latest)" || { fact "History does not show run $number as refused"; return 1; }
+  # Expect no storage, credential or disk of this request, and no VM 402. Seeing
+  # the normal storage and VM shows that the lists work.
+  left=$(onhost "pvesm status; ls /etc/pve/priv/storage; qm list; lvs --noheadings -o lv_name pve")
+  grep -q homelab-pbs <<<"$left"; grep -q vm-100- <<<"$left"
+  left=$(grep -E 'recover-|^ *402 |vm-402-' <<<"$left" || :)
+  [[ -z $left ]] || { printf 'Left behind\n%s\n' "$left"; fact 'A refused restore left something behind'; return 1; }
+  fact "Restore to ID $id was refused: public message, history and cleanup are right"
+}
+toobig() {
+  local snapshot request
+  snapshot=$(inside homelab backup list --json | jq -r '.data.points[0].snapshot')
+  say 'Fill the host with the CPU count of an empty VM, then ask for a restore'
+  onhost 'qm create 900 --name full --memory 64 --cores "$(nproc)"'
+  refusal 402 'Nothing was created. The destination host does not have enough free CPU, memory or storage for this VM.'
+  say 'Ask for a restore to an ID that is in use'
+  refusal 900 'Nothing was created. The destination host refused this backup or VM ID.'
+  onhost 'qm config 900 | grep -x "name: full" && qm destroy 900'
+  say 'Make room and ask again'
+  homelab backup restore experiments --source $host --snapshot "$snapshot" --to $host --storage local-lvm --id 402 --prepare --yes
+  request=$(grep -oE '[a-f0-9]{32}$' "$(latest)")
+  owner "backup approve $request" 'Approve and start this isolated restore now?' y
+  follow "$(last_run)"
+  homelab vm inspect 402
+  homelab backup history
+  awk -v run="$(last_run)" '$NF == run && / isolated / {found = 1} END {exit !found}' "$(latest)"
+  fact 'A new request passed after the host had room'
+}
+
+# Show why a retirement failed, and whether a plain rerun of its Deploy recovers.
+retiring() {
+  local failed
+  if retire; then fact 'The retirement passed'; return; fi
+  failed=$run
+  fact "The retirement in run $failed FAILED"
+  tail -n 80 "$work"/r2/homelab-recovery/diagnostics/"$failed"-*/nodes.log || :
+  onhost 'qm status 100 --verbose | grep -E "^(status|qmpstatus|uptime|lock)"; pvesh get /nodes/$(hostname)/tasks --vmid 100 --source all --limit 5 --output-format json | jq -r ".[].upid" | while read -r id; do echo "== $id"; pvenode task log "$id" | tail -n 40; done' || :
+  say 'Run the same Deploy again'
+  inside curl -fsS -H 'Authorization: Bearer fixture-gh' -H 'Content-Type: application/json' -d '{"ref":"main","inputs":{}}' \
+    https://api.github.com/repos/owner/homelab/actions/workflows/deploy.yml/dispatches
+  if follow "$(last_run)"; then fact 'A plain rerun finished the retirement'; else
+    fact 'A plain rerun FAILED too'
+    tail -n 80 "$work"/r2/homelab-recovery/diagnostics/"$(last_run)"-*/nodes.log || :
+  fi
+  homelab vm list
+  homelab backup history
+  return 1
+}
+
+# Silence the guest agent for 30 seconds right before four requests of the next Deploy:
+# cloud-init, the address, the host key and the key install. A wrapper around qm on the
+# host does it.
+silentagent() {
+  local number status=0 found
+  say 'Deploy while the guest agent of the management VM stops before four requests'
+  onhost "cat > /root/qm.silent" <<'SH'
+#!/bin/bash
+if [[ "$1 $2 $3" == 'guest exec 9101' ]]; then
+  for kind in cloud-init route ssh_host_ed25519_key.pub ssh_deletekeys; do
+    if [[ "$*" == *$kind* && ! -e /run/silent/$kind ]]; then
+      touch "/run/silent/$kind"
+      /root/qm.real guest exec 9101 -- systemd-run --collect sh -c 'systemctl stop qemu-guest-agent; sleep 30; systemctl start qemu-guest-agent' < /dev/null > /dev/null
+      sleep 3
+      echo "$(date -u +%T) stopped the agent before $kind" >> /run/silent/log
+    fi
+  done
+  /root/qm.real "$@"; code=$?
+  (( code == 0 )) || echo "$(date -u +%T) exit $code from: ${*:1:7}" | head -n 1 >> /run/silent/log
+  exit $code
+fi
+exec /root/qm.real "$@"
+SH
+  onhost 'mkdir -p /run/silent && cp -p /usr/sbin/qm /root/qm.real && chmod 755 /root/qm.silent && mount --bind /root/qm.silent /usr/sbin/qm && qm status 9101'
+  inside curl -fsS -H 'Authorization: Bearer fixture-gh' -H 'Content-Type: application/json' -d '{"ref":"main","inputs":{}}' \
+    https://api.github.com/repos/owner/homelab/actions/workflows/deploy.yml/dispatches
+  number=$(last_run)
+  follow "$number" || status=$?
+  onhost 'umount /usr/sbin/qm; cat /run/silent/log'
+  echo 'Lines of the Deploy about the agent'
+  # The step log is public. The rest of the output can be in the private log only.
+  found=$(grep -rhE 'guest agent on management' "$work/runs/$number" "$work"/r2/homelab-recovery/diagnostics/"$number"-* || :)
+  printf '%s\n' "$found" | uniq -c
+  tail -n 40 "$work"/r2/homelab-recovery/diagnostics/"$number"-*/nodes.log || :
+  (( status == 0 )) || { fact 'The Deploy FAILED when the agent was silent for 30 seconds'; return 1; }
+  [[ $(onhost 'grep -c "stopped the agent" /run/silent/log') == 4 && $(onhost 'grep -c exit /run/silent/log') -ge 4 ]] ||
+    { fact 'The agent was not silent at all four requests, so this proves nothing'; return 1; }
+  fact "The Deploy passed although the agent was silent at four requests. It logged $(grep -c 'Trying again' <<<"$found") retries"
 }
