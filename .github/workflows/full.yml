@@ -21,9 +21,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [1, 2, 3, 4, 5, 6, 7, 8]
+        include:
+          - {lane: small-updates-1, platform: '', stages: prepare activate boot inventory vm guest monitoring alerting power restart updates pbs backup writer saved retiring}
+          - {lane: small-restore-1, platform: '', stages: prepare activate boot inventory vm guest monitoring alerting power restart pbs backup writer saved restore retiring}
+          - {lane: all-1, platform: '1', stages: prepare activate boot inventory vm guest monitoring alerting dashboards vmbackup saved management restart updates restore repeat retiring}
+          - {lane: small-updates-2, platform: '', stages: prepare activate boot inventory vm guest monitoring alerting power restart updates pbs backup writer saved retiring}
+          - {lane: small-restore-2, platform: '', stages: prepare activate boot inventory vm guest monitoring alerting power restart pbs backup writer saved restore retiring}
+          - {lane: all-2, platform: '1', stages: prepare activate boot inventory vm guest monitoring alerting dashboards vmbackup saved management restart updates restore repeat retiring}
+          - {lane: small-updates-3, platform: '', stages: prepare activate boot inventory vm guest monitoring alerting power restart updates pbs backup writer saved retiring}
+          - {lane: all-3, platform: '1', stages: prepare activate boot inventory vm guest monitoring alerting dashboards vmbackup saved management restart updates restore repeat retiring}
     env:
-      FULL_PLATFORM: "1"
+      FULL_PLATFORM: ${{ matrix.platform }}
       FULL_WORK: /home/runner/full/lab
     steps:
       # No guest VM started on one of these machines has ever come up: it spins or idles
@@ -67,7 +75,7 @@ jobs:
           npm ci --prefix cli
           npm ci --prefix enroll
       - name: Run the whole lab
-        run: bash tests/full/run.sh
+        run: bash tests/full/run.sh ${{ matrix.stages }}
       - name: Copy the logs without credentials
         if: always() && hashFiles('tests/full/run.sh') != ''
         run: |
