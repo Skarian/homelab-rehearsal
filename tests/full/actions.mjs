@@ -101,7 +101,7 @@ async function steps(run, row, job, contexts, lab) {
   for (const file of Object.values(files)) writeFileSync(file, '')
   const process_ = { PATH: '/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin', HOME: join(root, 'home'), LANG: 'C.UTF-8', CI: 'true', GITHUB_ACTIONS: 'true',
     PIP_CACHE_DIR: join(lab.work, 'cache/pip'), npm_config_cache: join(lab.work, 'cache/npm'), TF_PLUGIN_CACHE_DIR: join(lab.work, 'cache/terraform'),
-    RUNNER_TEMP: temp, RUNNER_ENVIRONMENT: 'github-hosted', RUNNER_OS: 'Linux', GITHUB_JOB: contexts.id, GITHUB_WORKSPACE: workspace, SSH_AUTH_SOCK: lab.agent,
+    RUNNER_TEMP: temp, RUNNER_ENVIRONMENT: 'github-hosted', RUNNER_OS: 'Linux', HOMELAB_TEST_DETAILS: 'true', GITHUB_JOB: contexts.id, GITHUB_WORKSPACE: workspace, SSH_AUTH_SOCK: lab.agent,
     ...Object.fromEntries(['ref', 'actor', 'repository_owner', 'repository', 'event_name', 'run_attempt', 'run_id', 'sha']
       .map(k => ['GITHUB_' + k.toUpperCase(), github[k]])), ...files }
   contexts.env = { ...contexts.env, ...strings(job.env, contexts) }

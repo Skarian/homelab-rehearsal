@@ -94,6 +94,9 @@ network() {
     sudo ip link set lab-tap master lab0 up
     sudo sysctl -qw net.ipv4.ip_forward=1
     sudo iptables -t nat -A POSTROUTING -s $lan.0/24 ! -d $lan.0/24 -j MASQUERADE
+    # Docker can drop all other forwarded traffic.
+    sudo iptables -I FORWARD -i lab0 -j ACCEPT
+    sudo iptables -I FORWARD -o lab0 -j ACCEPT
   fi
   [[ $(ip address show dev lab0) == *" $lan.2/"* ]] || sudo ip address add $lan.2/24 dev lab0
   [[ -f $work/names ]] || : > "$work/names"
@@ -214,6 +217,8 @@ stop() {
   if [[ -f $work/ns.pid ]]; then sudo kill "$(cat "$work/ns.pid")" 2>/dev/null || :; fi
   if [[ -S $work/agent.sock ]]; then pkill -f "ssh-agent -a $work/agent.sock" || :; fi
   sudo pkill -F "$work/dnsmasq.pid" 2>/dev/null || :
+  sudo iptables -D FORWARD -i lab0 -j ACCEPT 2>/dev/null || :
+  sudo iptables -D FORWARD -o lab0 -j ACCEPT 2>/dev/null || :
   sudo iptables -t nat -D POSTROUTING -s $lan.0/24 ! -d $lan.0/24 -j MASQUERADE 2>/dev/null || :
   sudo ip link del lab-tap 2>/dev/null || :
   sudo ip link del lab0 2>/dev/null || :
@@ -223,6 +228,13 @@ stop() {
 # Copy the logs for a public artifact. All credentials here are fixtures, but
 # leave their values and every private key out anyway.
 logs() {
+  # The journals explain what a retry hides.
+  local id units
+  for id in 0 9101 9102; do
+    units=(journalctl -b -p "$([[ $id == 0 ]] && echo warning || echo info)" --no-pager -n 3000)
+    [[ $id == 0 ]] || units=(qm guest exec "$id" --timeout 60 -- "${units[@]}")
+    timeout 90 "$0" onhost "${units[@]}" 2>/dev/null | { [[ $id == 0 ]] && cat || jq -r '."out-data" // empty'; } > "$work/journal-$id.log" || :
+  done
   python3 - "$work" "$1" <<'PY'
 import json, pathlib, re, sys
 work, out = map(pathlib.Path, sys.argv[1:])
@@ -376,6 +388,7 @@ joined() {
     if [[ $(jq -c 'del(.lastSeen)' <<<"$current") != "$previous" ]]; then
       previous=$(jq -c 'del(.lastSeen)' <<<"$current"); echo "$(date -u +%T) $previous"
     fi
+    if (( $(jq -r '.retries.count // 0' <<<"$current") > 2 )); then homelab logs --lab --allow-providers --allow-vaults; return 1; fi
     run=$(jq -r '.run // empty' <<<"$current")
     if [[ -n $run ]]; then
       # Unplug the USB drive. Its image needs the disk space of this machine.
