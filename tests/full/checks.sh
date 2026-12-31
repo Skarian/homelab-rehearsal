@@ -3,6 +3,7 @@
 #   ... dashboards vmbackup saved lostjob acmekeys   with `faults` before dashboards
 #   ... guest fill monitoring alerting dashboards vmbackup overlap saved
 #   ... dashboards management slowboot
+#   ... dashboards vmbackup saved toobig
 fact() { printf '%s\t%s\n' "$(date -u +%T)" "$*" | tee -a "$work/checks.tsv"; }
 active() { inside homelab status --json | jq -r '.data.active[]'; }
 
@@ -50,6 +51,7 @@ faulted() {
 acmekeys() {
   local result
   say 'Register certificate accounts until a real key is refused'
+  [[ $(lab field 'Proxmox backup console' password) =~ ^[A-Za-z0-9]{32}$ ]] || { fact 'The lab has no console password'; return 1; }
   { printf "cat > /root/keys.py <<'PY'\n"; cat <<'PY'
 import base64, json, os, sys, time, types
 sys.path.insert(0, "/usr/local/sbin")
@@ -132,20 +134,241 @@ SH
   return $from
 }
 
-# Boot the guest slowly, as a busy or weak host does, then ask for a reboot.
+# Boot the guest slowly, as a busy or weak host does, then ask for a reboot. The first
+# request must get lost and a later one must work.
+powerstep() { cat "$work/runs/$(last_run)"/*/*'request power once.txt'; }
 slowboot() {
-  local limit
-  for limit in 0.3 0.15 0.08; do
-    say "Reboot the VM soon after a start with $limit of one CPU"
-    if [[ $(onhost qm status 100) != *stopped ]]; then approve vm stop experiments; fi
-    onhost "qm set 100 --cpulimit $limit"
-    approve vm start experiments
-    if approve vm reboot experiments; then fact "limit $limit: the reboot passed"; else fact "limit $limit: the reboot FAILED"; fi
-    onhost "qm status 100 --verbose | grep -E '^(status|uptime)'; qm guest cmd 100 ping && echo 'The guest agent answers now' || :"
-    cat "$work/runs/$(last_run)"/*/*'request power once.txt' | tail -12
-    # Give the CPU back so that the guest can finish booting and show its journal.
-    onhost "qm set 100 --delete cpulimit"
-    answers 100 900
-    powerlog 100 2
+  local limit=0.3 asked result=0
+  say "Reboot the VM soon after a start with $limit of one CPU"
+  if [[ $(onhost qm status 100) != *stopped ]]; then approve vm stop experiments; fi
+  onhost "qm set 100 --cpulimit $limit"
+  approve vm start experiments
+  approve vm reboot experiments || result=$?
+  powerstep | tail -n 20
+  asked=$(powerstep | grep -c 'Asking again' || :)
+  onhost "qm status 100 --verbose | grep -E '^(status|uptime|pid)'"
+  # Give the CPU back so that the guest can finish booting and show its journal.
+  onhost "qm set 100 --delete cpulimit"
+  answers 100 900
+  powerlog 100 $((asked + 2))
+  (( result == 0 )) || { fact "limit $limit: the reboot FAILED after $asked repeated requests"; return 1; }
+  (( asked > 0 )) || { fact "limit $limit: the first request already worked, so this proves nothing"; return 1; }
+  fact "limit $limit: the reboot passed after $asked repeated requests"
+}
+# A guest without an agent that ignores the power button.
+deafvm() {
+  local before after result=0
+  say 'Reboot a VM that never reacts'
+  onhost "qm guest exec 100 --timeout 60 -- sh -c 'mkdir -p /etc/systemd/logind.conf.d; printf \"[Login]\\nHandlePowerKey=ignore\\n\" > /etc/systemd/logind.conf.d/deaf.conf; cat /etc/systemd/logind.conf.d/deaf.conf; systemctl restart systemd-logind; systemd-run sh -c \"sleep 5; systemctl stop qemu-guest-agent\"'"
+  sleep 15
+  if onhost 'qm guest cmd 100 ping' 2>/dev/null; then echo 'The guest agent still answers' >&2; return 1; fi
+  before=$(onhost cat /var/run/qemu-server/100.pid)
+  approve vm reboot experiments || result=$?
+  powerstep | tail -n 25
+  after=$(onhost cat /var/run/qemu-server/100.pid)
+  onhost "qm status 100 --verbose | grep -E '^(status|uptime|pid)'"
+  onhost "journalctl --no-pager --since -15min | grep -E 'requesting reboot of VM 100'"
+  (( result != 0 )) || { fact 'A VM that ignores requests was reported as rebooted'; return 1; }
+  [[ $before == "$after" ]] || { fact "The VM has another process ($before, then $after)"; return 1; }
+  powerstep | grep -F 'Power request failed' | grep -F 'The VM ignored 6 reboot requests and is still running.' || { fact 'The public message is not the expected one'; return 1; }
+  fact "A VM that never reacts kept running as process $after and got the plain message"
+}
+
+# Ask for a restore that the host must refuse, and look at everything it leaves behind.
+#   refusal ID 'public message'
+refusal() {
+  local id=$1 message=$2 number request public left
+  homelab backup restore experiments --source $host --snapshot "$snapshot" --to $host --storage local-lvm --id "$id" --prepare --yes
+  request=$(grep -oE '[a-f0-9]{32}$' "$(latest)")
+  owner "backup approve $request" 'Approve and start this isolated restore now?' y
+  number=$(last_run)
+  follow "$number" failure
+  # The lab also prints the private reason. The line for the public starts with the action.
+  public=$(cat "$work/runs/$number"/*/*'recover a disconnected copy'*.txt | grep '^Recover VM failed')
+  echo "Public message: $public"
+  grep -qF "$message" <<<"$public"
+  if grep -E 'Short by|vCPU\(s\)|bytes' <<<"$public"; then echo 'The public message shows the size of the shortage' >&2; return 1; fi
+  homelab backup history
+  awk -v run="$number" '$NF == run && / restore / && / refused / {found = 1} END {exit !found}' "$(latest)" || { fact "History does not show run $number as refused"; return 1; }
+  # Expect no storage, credential or disk of this request, and no VM 402. Seeing
+  # the normal storage and VM shows that the lists work.
+  left=$(onhost "pvesm status; ls /etc/pve/priv/storage; qm list; lvs --noheadings -o lv_name pve")
+  grep -q homelab-pbs <<<"$left"; grep -q vm-100- <<<"$left"
+  left=$(grep -E 'recover-|^ *402 |vm-402-' <<<"$left" || :)
+  [[ -z $left ]] || { printf 'Left behind\n%s\n' "$left"; fact 'A refused restore left something behind'; return 1; }
+  fact "Restore to ID $id was refused: public message, history and cleanup are right"
+}
+toobig() {
+  local snapshot request
+  snapshot=$(inside homelab backup list --json | jq -r '.data.points[0].snapshot')
+  say 'Fill the host with the CPU count of an empty VM, then ask for a restore'
+  onhost 'qm create 900 --name full --memory 64 --cores "$(nproc)"'
+  refusal 402 'Nothing was created. The destination host does not have enough free CPU, memory or storage for this VM.'
+  say 'Ask for a restore to an ID that is in use'
+  refusal 900 'Nothing was created. The destination host refused this backup or VM ID.'
+  onhost 'qm config 900 | grep -x "name: full" && qm destroy 900'
+  say 'Make room and ask again'
+  homelab backup restore experiments --source $host --snapshot "$snapshot" --to $host --storage local-lvm --id 402 --prepare --yes
+  request=$(grep -oE '[a-f0-9]{32}$' "$(latest)")
+  owner "backup approve $request" 'Approve and start this isolated restore now?' y
+  follow "$(last_run)"
+  homelab vm inspect 402
+  homelab backup history
+  awk -v run="$(last_run)" '$NF == run && / isolated / {found = 1} END {exit !found}' "$(latest)"
+  fact 'A new request passed after the host had room'
+}
+
+# Show why a retirement failed, and whether a plain rerun of its Deploy recovers.
+retiring() {
+  local failed result=0
+  onhost 'cat > /root/confwatch.sh' <<'SH'
+conf=/etc/pve/qemu-server/100.conf last= node=$(hostname -s)
+while :; do
+  now="$(sha1sum < $conf 2>/dev/null | cut -c1-40) $(cat /var/run/qemu-server/100.pid 2>/dev/null)"
+  if [[ $now != "$last" ]]; then
+    last=$now
+    printf '\n==== %s file and process: %s\n' "$(date -u +%T.%N | cut -c1-12)" "$now"
+    grep -v cipassword $conf
+    echo "-- status $(qm status 100)"
+    echo "-- digest $(pvesh get /nodes/$node/qemu/100/config --output-format json | grep -oE '"digest":"[a-f0-9]+"')"
+    echo '-- pending'; qm pending 100 | grep -v cipassword
+    echo "-- read until $(date -u +%T)"
+  fi
+  sleep 0.2
+done
+SH
+  onhost 'systemd-run --unit=confwatch sh -c "bash /root/confwatch.sh > /root/confwatch.log 2>&1"; sleep 6'
+  # Bash ignores a failed step inside a tested function, so ask for the result itself.
+  retire || :
+  [[ $(lab run "$run" | jq -r .conclusion) == success ]] || result=1
+  onhost 'sleep 5; systemctl stop confwatch; cat /root/confwatch.log' | tee "$work/confwatch.log"
+  if (( result == 0 )); then fact 'The retirement passed'; return; fi
+  failed=$run
+  fact "The retirement in run $failed FAILED"
+  tail -n 80 "$work"/r2/homelab-recovery/diagnostics/"$failed"-*/nodes.log || :
+  onhost 'qm status 100 --verbose | grep -E "^(status|qmpstatus|uptime|lock)"; pvesh get /nodes/$(hostname)/tasks --vmid 100 --source all --limit 5 --output-format json | grep -oE "UPID:[^\"]+" | while read -r id; do echo "== $id"; pvenode task log "$id" | tail -n 40; done' || :
+  say 'Run the same Deploy again'
+  inside curl -fsS -H 'Authorization: Bearer fixture-gh' -H 'Content-Type: application/json' -d '{"ref":"main","inputs":{}}' \
+    https://api.github.com/repos/owner/homelab/actions/workflows/deploy.yml/dispatches
+  if follow "$(last_run)"; then fact 'A plain rerun finished the retirement'; else
+    fact 'A plain rerun FAILED too'
+    tail -n 80 "$work"/r2/homelab-recovery/diagnostics/"$(last_run)"-*/nodes.log || :
+  fi
+  homelab vm list
+  homelab backup history
+  return 1
+}
+
+# Silence the guest agent for 30 seconds right before four requests of the next Deploy:
+# cloud-init, the address, the host key and the key install. A wrapper around qm on the
+# host does it.
+silentagent() {
+  local number status=0 found
+  say 'Deploy while the guest agent of the management VM stops before four requests'
+  onhost "cat > /root/qm.silent" <<'SH'
+#!/bin/bash
+if [[ "$1 $2 $3" == 'guest exec 9101' ]]; then
+  for kind in cloud-init route ssh_host_ed25519_key.pub ssh_deletekeys; do
+    if [[ "$*" == *$kind* && ! -e /run/silent/$kind ]]; then
+      touch "/run/silent/$kind"
+      /root/qm.real guest exec 9101 -- systemd-run --collect sh -c 'systemctl stop qemu-guest-agent; sleep 30; systemctl start qemu-guest-agent' < /dev/null > /dev/null
+      sleep 3
+      echo "$(date -u +%T) stopped the agent before $kind" >> /run/silent/log
+    fi
   done
+  /root/qm.real "$@"; code=$?
+  (( code == 0 )) || echo "$(date -u +%T) exit $code from: ${*:1:7}" | head -n 1 >> /run/silent/log
+  exit $code
+fi
+exec /root/qm.real "$@"
+SH
+  onhost 'mkdir -p /run/silent && cp -p /usr/sbin/qm /root/qm.real && chmod 755 /root/qm.silent && mount --bind /root/qm.silent /usr/sbin/qm && qm status 9101'
+  inside curl -fsS -H 'Authorization: Bearer fixture-gh' -H 'Content-Type: application/json' -d '{"ref":"main","inputs":{}}' \
+    https://api.github.com/repos/owner/homelab/actions/workflows/deploy.yml/dispatches
+  number=$(last_run)
+  follow "$number" || status=$?
+  onhost 'umount /usr/sbin/qm; cat /run/silent/log'
+  echo 'Lines of the Deploy about the agent'
+  # The step log is public. The rest of the output can be in the private log only.
+  found=$(grep -rhE 'guest agent on management' "$work/runs/$number" "$work"/r2/homelab-recovery/diagnostics/"$number"-* || :)
+  printf '%s\n' "$found" | uniq -c
+  tail -n 40 "$work"/r2/homelab-recovery/diagnostics/"$number"-*/nodes.log || :
+  (( status == 0 )) || { fact 'The Deploy FAILED when the agent was silent for 30 seconds'; return 1; }
+  [[ $(onhost 'grep -c "stopped the agent" /run/silent/log') == 4 && $(onhost 'grep -c exit /run/silent/log') -ge 4 ]] ||
+    { fact 'The agent was not silent at all four requests, so this proves nothing'; return 1; }
+  fact "The Deploy passed although the agent was silent at four requests. It logged $(grep -c 'Trying again' <<<"$found") retries"
+}
+
+# Drop port 22 to the host for 40 seconds while a Deploy configures the host reports.
+dropssh() {
+  local number address packets status=0 rule deadline
+  say 'Deploy while SSH to the host is lost for 40 seconds'
+  address=$(inside getent ahostsv4 $host.$domain | awk 'NR == 1 {print $1}')
+  [[ $address == 100.64.* ]]
+  rule=(OUTPUT -d "$address" -p tcp --dport 22)
+  inside curl -fsS -H 'Authorization: Bearer fixture-gh' -H 'Content-Type: application/json' -d '{"ref":"main","inputs":{}}' \
+    https://api.github.com/repos/owner/homelab/actions/workflows/deploy.yml/dispatches
+  number=$(last_run)
+  deadline=$((SECONDS+1500))
+  until grep -rqs 'Configuring host reports' "$work/runs/$number"; do
+    (( SECONDS < deadline )) || { echo 'Gave up waiting for the Deploy to configure host reports' >&2; return 1; }
+    sleep 0.2
+  done
+  # The first rule counts new connections. The second drops the open ones too.
+  sudo iptables -I "${rule[@]}" -j DROP
+  sudo iptables -I "${rule[@]}" --syn -j DROP
+  echo "$(date -u +%T) port 22 on $address dropped"
+  sleep 40
+  sudo iptables -nvxL OUTPUT | grep 'dpt:22'
+  packets=$(sudo iptables -nvxL OUTPUT | awk '/dpt:22/ && /flags/ {print $1; exit}')
+  sudo iptables -D "${rule[@]}" --syn -j DROP
+  sudo iptables -D "${rule[@]}" -j DROP
+  echo "$(date -u +%T) port 22 open again. $packets connection requests were dropped"
+  follow "$number" || status=$?
+  grep -rhE 'Configuring host reports|UNREACHABLE|timed out|unreachable=' "$work/runs/$number" | tail -n 12
+  tail -n 12 "$work/tailscaled.log"
+  (( status == 0 )) || { fact 'The Deploy FAILED after SSH was lost for 40 seconds'; return 1; }
+  (( packets > 0 )) || { fact 'No new connection was tried during the loss, so this proves nothing'; return 1; }
+  fact "The Deploy passed although SSH was lost for 40 seconds and $packets connection requests were dropped"
+}
+
+# Every alert that opened or closed so far, next to the stages that ran.
+openings() {
+  echo 'Alerts opened and closed (UTC)'
+  inside homelab alerts list --json | jq -r '.data | (.history[] | [(.at / 1000 | strftime("%T")), (if .open then "opened" else "closed" end), .id] | @tsv), "active now: \(.active | join(" "))"'
+}
+# Report every 15 seconds, so that a short gap during a Deploy is seen too. The normal
+# timer hits such a gap only by chance.
+oftenreport() {
+  onhost "systemd-run --unit=often-report sh -c 'while :; do systemctl start homelab-report.service; sleep 15; done'"
+}
+normalreport() { onhost 'systemctl stop often-report'; }
+
+# A stopped backup VM must open its offline alert, but only after 15 minutes. The first bad
+# report and the one that opens the alert can each be up to five minutes late.
+stoppedvm() {
+  local id=node01/backup/offline since opened deadline
+  say 'Stop the backup VM until its offline alert opens'
+  active | grep . && echo 'These alerts were already active' || echo 'No alert was active'
+  if active | grep -qx "$id"; then fact 'The offline alert was open before the VM stopped'; return 1; fi
+  onhost 'qm shutdown 9102 --timeout 180 && qm status 9102' || return 1
+  since=$(date +%s) deadline=$((SECONDS + 1740))
+  echo "$(date -u +%T) the backup VM is off"
+  until active | grep -qx "$id"; do
+    (( SECONDS < deadline )) || { openings; fact 'No offline alert opened within 29 minutes'; return 1; }
+    sleep 20
+  done
+  opened=$(inside homelab alerts list --json | jq -r --arg id "$id" '[.data.history[] | select(.id == $id and .open)] | last.at / 1000 | floor')
+  echo "$(date -u +%T) the alert is open"
+  openings
+  (( opened - since >= 900 )) || { fact "The offline alert opened only $((opened - since)) seconds after the VM stopped"; return 1; }
+  fact "The offline alert opened $(((opened - since) / 60)) minutes after the backup VM stopped"
+  onhost 'qm start 9102' || return 1
+  deadline=$((SECONDS + 900))
+  while active | grep -qx "$id"; do
+    (( SECONDS < deadline )) || { openings; fact 'The offline alert stayed open 15 minutes after the VM started'; return 1; }
+    sleep 20
+  done
+  openings
+  fact 'The offline alert closed after the backup VM started again'
 }
