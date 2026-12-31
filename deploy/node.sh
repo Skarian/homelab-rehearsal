@@ -10,13 +10,18 @@ cat "${CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}" "$PVE_CA_FILE" > "$work/c
 export SSL_CERT_FILE=$work/ca-bundle.pem
 
 progress "Bootstrapping Proxmox on $HOMELAB_NODE"
-ANSIBLE_SSH_ARGS="-F $HOMELAB_SSH_CONFIG" ansible-playbook -i "$HOMELAB_INVENTORY" \
+ANSIBLE_SSH_ARGS="-o ConnectTimeout=60 -F $HOMELAB_SSH_CONFIG" ansible-playbook -i "$HOMELAB_INVENTORY" \
   "$repo/proxmox/playbooks/bootstrap-proxmox.yml"
 
 progress "Issuing a temporary API token on $HOMELAB_NODE"
 pve_token "$HOMELAB_NODE"
 progress "Initializing Terraform state for $HOMELAB_NODE"
 terraform init -input=false -no-color -lockfile=readonly
+terraform show -json > "$work/state.json"
+if jq -e '[.. | objects | select(.tainted == true and .type == "proxmox_virtual_environment_vm")] | length > 0' "$work/state.json" >/dev/null; then
+  progress "Clearing a VM that was only partly created on $HOMELAB_NODE"
+  python3 -B "$repo/deploy/unfinished.py" "$work/state.json"
+fi
 progress "Planning guest changes on $HOMELAB_NODE"
 terraform plan -input=false -no-color -out="$work/plan"
 terraform show -json "$work/plan" > "$work/plan.json"
@@ -30,7 +35,7 @@ if [[ $templates != '[]' ]]; then
   progress "Checking capacity before preparing guest templates on $HOMELAB_NODE"
   python3 "$repo/deploy/capacity.py" "$work/plan.json" --prepare
   progress "Preparing guest templates on $HOMELAB_NODE"
-  ANSIBLE_SSH_ARGS="-F $HOMELAB_SSH_CONFIG" ansible-playbook -i "$HOMELAB_INVENTORY" \
+  ANSIBLE_SSH_ARGS="-o ConnectTimeout=60 -F $HOMELAB_SSH_CONFIG" ansible-playbook -i "$HOMELAB_INVENTORY" \
     "$repo/images/prepare.yml" -e "{\"template_ids\":$templates}"
 fi
 progress "Checking current capacity for the saved plan on $HOMELAB_NODE"
