@@ -6,7 +6,7 @@ import { stripVTControlCharacters } from 'node:util'
 const [command, ...rest] = process.argv.slice(2)
 const child = spawn('script', ['-qefc', 'stty cols 180 rows 50; exec homelab ' + command, '/dev/null'], { stdio: ['pipe', 'pipe', 'inherit'] })
 let pending = '', timer
-const waiting = () => { clearTimeout(timer); timer = setTimeout(() => { console.error('\nStill waiting for: ' + rest[0]); child.kill() }, 3000_000) }
+const waiting = () => { clearTimeout(timer); timer = setTimeout(() => { console.error('\nGave up after 15 minutes waiting for: ' + (rest[0] ?? 'the command to finish')); child.kill() }, 900_000) }
 waiting()
 child.stdout.setEncoding('utf8')
 child.stdout.on('data', chunk => {

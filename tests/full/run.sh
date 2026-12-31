@@ -45,13 +45,22 @@ inside() {
     env -i -C "$work/owner" HOME="$work/owner" PATH="$work/owner/bin:$work/global/bin:/usr/local/bin:/usr/bin:/bin" \
     TERM=xterm LANG=C.UTF-8 NO_COLOR=1 SSH_AUTH_SOCK="$work/agent.sock" NODE_EXTRA_CA_CERTS="$work/trust.pem" "$@"
 }
+# Repeat a command until it succeeds: await SECONDS 'what it waits for' command ...
+await() {
+  local end=$((SECONDS+$1)) what=$2; shift 2
+  until "$@"; do
+    (( SECONDS < end )) || { echo "Gave up waiting for $what" >&2; return 1; }
+    sleep 2
+  done
+}
 # Keep whole terminal sessions in cli/. Show the end of each.
 show() { LC_ALL=C.UTF-8 sed -E 's/\x1b\[[0-9;?]*[a-zA-Z]//g; s/\r+$//; s/.*\r//; /[◒◐◓◑] /d' "$1" | grep -v '^$' | tail -n "${2:-15}"; }
 homelab() {
   local log status=0
   log=$work/cli/$(date -u +%H%M%S)-$(tr -c 'a-z0-9\n' - <<<"$1${2:+-$2}").txt
   printf '$ homelab %s\n' "$*" > "$log"
-  inside homelab "$@" >> "$log" 2>&1 || status=$?
+  inside timeout 900 homelab "$@" >> "$log" 2>&1 || status=$?
+  [[ $status != 124 ]] || echo "Gave up after 15 minutes: homelab $*" >&2
   show "$log" 40
   printf '%s\t%s\n' "$status" "$*" >> "$work/results.tsv"
   return "$status"
@@ -69,8 +78,11 @@ owner() {
 }
 reads=('Check GitHub, Cloudflare and Tailscale?' y 'Check 1Password vaults and credentials?' y)
 follow() {
-  local id=$1 state want=${2:-success}
-  while state=$(lab run "$id" | jq -r '.status + " " + (.conclusion // "")') && [[ $state != completed* ]]; do sleep 5; done
+  local id=$1 state want=${2:-success} deadline=$((SECONDS+2700))
+  while state=$(lab run "$id" | jq -r '.status + " " + (.conclusion // "")') && [[ $state != completed* ]]; do
+    (( SECONDS < deadline )) || { echo "Gave up waiting for run $id, which is $state" >&2; lab run "$id" | jq -c '.jobs[] | [.name, .status, .conclusion]'; return 1; }
+    sleep 5
+  done
   echo "Run $id $state"
   [[ $state == "completed $want" ]] || { lab run "$id" | jq -r '.jobs[] | .name, (.steps[] | select(.conclusion == "failure") | "  failed: " + .name)'; return 1; }
 }
@@ -125,7 +137,8 @@ serve() {
       echo $$ > "$W/ns.pid"
       exec setpriv --reuid "$ME" --regid "$MY" --init-groups --inh-caps=+net_bind_service --ambient-caps=+net_bind_service "$NODE" "$SERVER"' \
     >> "$log" 2>&1 < /dev/null &
-  until lab get worker >/dev/null 2>&1; do sleep 1; sudo kill -0 "$(cat "$work/ns.pid" 2>/dev/null)" 2>/dev/null || { tail "$log"; return 1; }; done
+  local deadline=$((SECONDS+60))
+  until lab get worker >/dev/null 2>&1; do sleep 1; (( SECONDS < deadline )) && sudo kill -0 "$(cat "$work/ns.pid" 2>/dev/null)" 2>/dev/null || { tail "$log"; return 1; }; done
   # Never let a rehearsal reach a real provider.
   for name in $FULL_NAMES x.r2.cloudflarestorage.com; do
     [[ $(inside getent ahostsv4 $name | awk 'NR == 1 {print $1}') == "$lan.1" ]] || { echo "$name is not local" >&2; return 1; }
@@ -205,7 +218,7 @@ join() {
   # shellcheck disable=SC2024 # This user owns the log.
   sudo nsenter -t "$(cat "$work/ns.pid")" -m setsid "$cache/bin/tailscaled" --tun=lab-ts --no-logs-no-support --port=41642 \
     --state="$work/tailscaled.state" --socket="$work/tailscaled.sock" > "$work/tailscaled.log" 2>&1 < /dev/null &
-  until sudo test -S "$work/tailscaled.sock"; do sleep 1; done
+  await 60 'the Tailscale client' sudo test -S "$work/tailscaled.sock"
   "${client[@]}" up --timeout=60s --auth-key="$key" --hostname=runner --accept-dns=false --netfilter-mode=off
   "${client[@]}" status
 }
@@ -341,8 +354,13 @@ activate() {
 }
 
 qemu() {
+  local cpu=host
+  # Guests of an Intel VM on Hyper-V with a kernel after 6.12 can stop when their timer
+  # interrupt never arrives: https://github.com/NixOS/nixpkgs/issues/571838
+  if grep -q GenuineIntel /proc/cpuinfo && [[ $(systemd-detect-virt || :) == microsoft ]]; then cpu+=,-kvmclock,-tsc-deadline; fi
+  echo "Host CPU: $cpu"; grep -m2 -E '^(model name|flags)' /proc/cpuinfo
   # Deployment itself refuses to overcommit the host.
-  qemu-system-x86_64 -machine q35,accel=kvm,smm=on -cpu host -display none \
+  qemu-system-x86_64 -machine q35,accel=kvm,smm=on -cpu "$cpu" -display none \
     -smp "${FULL_CPUS:-$((2 + ${#FULL_PLATFORM} * 2))}" -m "${FULL_MEMORY:-$((4608 + ${#FULL_PLATFORM} * 7680))M}" \
     -global driver=cfi.pflash01,property=secure,value=on \
     -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.ms.fd \
@@ -380,7 +398,7 @@ boot() {
 }
 status() { inside homelab enrollment status --allow-providers --allow-vaults --json | jq -c --arg h $host '.data.hosts[] | select(.name == $h)'; }
 joined() {
-  local current previous='' deadline=$((SECONDS+3000))
+  local current previous='' deadline=$((SECONDS+1500))
   say 'Follow the installation in homelab enrollment status'
   while (( SECONDS < deadline )); do
     kill -0 "$(cat "$work/vm/pid")"
@@ -440,7 +458,8 @@ inventory() {
 
 latest() { find "$work/cli" -name '*.txt' -printf '%T@ %p\n' | sort -n | tail -1 | cut -d' ' -f2; }
 # The owner's own Tailscale SSH session on the host.
-onhost() { inside ssh -o StrictHostKeyChecking=accept-new root@$host.$domain "$@"; }
+onhost() { inside timeout 1800 ssh -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=15 -o ServerAliveCountMax=8 root@$host.$domain "$@"; }
+answers() { await 600 "the guest agent of VM $1" onhost "qm guest cmd $1 ping 2>/dev/null"; }
 vm() {
   say 'Add the VM from images/README.md and deploy it'
   mkdir -p "$work/config/terraform/hosts"
@@ -458,7 +477,13 @@ guest() {
   say 'Verify the first connection, then use vm ssh'
   read -r _ id ip < <(onhost homelab-ip experiments --with-id | tr '\t' ' ')
   echo "VM $id at $ip"
-  onhost qm guest exec "$id" --timeout 0 -- cloud-init status --wait --long | jq -r '."out-data"' | head -3
+  if ! onhost timeout 1200 qm guest exec "$id" --timeout 900 -- cloud-init status --wait --long > "$work/cloud-init"; then
+    say 'The guest stopped answering: its CPU state, twice'
+    onhost "cat /sys/devices/system/clocksource/clocksource0/current_clocksource; qm status $id --verbose | grep -E 'cpu|mem|status|uptime'
+      for _ in 1 2; do echo 'info registers' | timeout 20 qm monitor $id | grep -E 'RIP|HLT|CR3'; sleep 5; done" || :
+    return 1
+  fi
+  jq -r '."out-data"' "$work/cloud-init" | head -3
   inside ssh-keyscan -t ed25519 "$ip" 2>/dev/null > "$work/guest-key"
   [[ $(onhost qm guest exec "$id" -- ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | jq -r '."out-data"' | cut -d' ' -f2) == "$(ssh-keygen -lf "$work/guest-key" | cut -d' ' -f2)" ]]
   cat "$work/guest-key" >> "$work/owner/.ssh/known_hosts"
@@ -523,11 +548,11 @@ restart() {
   approve vm start experiments
   # The guest is still booting. The request has to wait for it.
   approve vm reboot experiments
-  onhost 'until qm guest cmd 100 ping 2>/dev/null; do sleep 2; done'
+  answers 100
   homelab vm list
 }
 reboot() {
-  local previous before now deadline=$((SECONDS+600))
+  local previous before now deadline=$((SECONDS+1500))
   say 'Reboot the host and wait for it and every VM to return'
   previous=$(onhost cat /proc/sys/kernel/random/boot_id)
   before=$(running)
@@ -545,7 +570,7 @@ reboot() {
 running() { inside homelab vm list --json | jq -r '.data.vms[] | select(.status == "running") | .name' | sort; }
 report() {
   # A platform VM can still be starting its services.
-  local deadline=$((SECONDS+300))
+  local deadline=$((SECONDS+900))
   until onhost systemctl start homelab-report.service && lab cron >/dev/null &&
     [[ -z ${FULL_PLATFORM:-} || $(inside homelab status --json | jq -r '[.data.active[] | select(endswith("/offline"))] | length') == 0 ]]; do
     (( SECONDS < deadline )) || break
@@ -557,7 +582,7 @@ updates() {
   say 'Install security updates with the command from homelab health'
   expect 4 health
   command=$(grep -o "ssh root@.*dist-upgrade'" "$(latest)")
-  inside bash -c "${command/dist-upgrade/dist-upgrade -y}" > "$work/upgrade.log" 2>&1 < /dev/null || { tail -40 "$work/upgrade.log"; return 1; }
+  inside timeout 1800 bash -c "${command/dist-upgrade/dist-upgrade -y}" > "$work/upgrade.log" 2>&1 < /dev/null || { tail -40 "$work/upgrade.log"; return 1; }
   tail -4 "$work/upgrade.log"
   reboot
   report
@@ -568,7 +593,7 @@ updates() {
 trusted() {
   local id=$1 role=$2
   say "Trust the test certificate authorities in the $role VM"
-  onhost "until qm guest cmd $id ping 2>/dev/null; do sleep 2; done"
+  answers "$id"
   onhost qm guest exec "$id" --timeout 300 --pass-stdin 1 -- bash < "$work/trust.sh" | jq -e '.exitcode == 0'
 }
 # Place a VM through the CLI's pull request, then run the same command again.
@@ -647,7 +672,7 @@ saved() {
   local deadline=$((SECONDS+1200))
   until [[ $(inside homelab backup list --json | jq '.data.points | length') != 0 ]]; do
     if onhost systemctl is-failed -q homelab-vm-backup.service; then onhost journalctl -u homelab-vm-backup --no-pager | tail -30; return 1; fi
-    (( SECONDS < deadline )) || return 1
+    (( SECONDS < deadline )) || { echo 'Gave up waiting for the first backup' >&2; return 1; }
     sleep 10
   done
   homelab backup list
