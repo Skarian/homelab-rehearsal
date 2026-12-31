@@ -21,9 +21,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [1, 2, 3, 4, 5, 6, 7, 8]
+        include:
+          - {lane: late-1, stages: prepare activate boot inventory vm guest monitoring alerting power restart pbs backup writer saved updates latebackup}
+          - {lane: late-2, stages: prepare activate boot inventory vm guest monitoring alerting power restart pbs backup writer saved updates latebackup}
+          - {lane: late-3, stages: prepare activate boot inventory vm guest monitoring alerting power restart pbs backup writer saved updates latebackup}
     env:
-      FULL_PLATFORM: "1"
+      FULL_PLATFORM: ""
       FULL_WORK: /home/runner/full/lab
     steps:
       # No guest VM started on one of these machines has ever come up: it spins or idles
@@ -67,7 +70,7 @@ jobs:
           npm ci --prefix cli
           npm ci --prefix enroll
       - name: Run the whole lab
-        run: bash tests/full/run.sh
+        run: bash tests/full/run.sh ${{ matrix.stages }}
       - name: Copy the logs without credentials
         if: always() && hashFiles('tests/full/run.sh') != ''
         run: |
