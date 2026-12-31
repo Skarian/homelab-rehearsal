@@ -372,9 +372,9 @@ qemu() {
   # interrupt never arrives: https://github.com/NixOS/nixpkgs/issues/571838
   if grep -q GenuineIntel /proc/cpuinfo && [[ $(systemd-detect-virt || :) == microsoft ]]; then cpu+=${FULL_CPU-,-kvmclock,-tsc-deadline}; fi
   echo "Host CPU: $cpu"; grep -m2 -E '^(model name|flags)' /proc/cpuinfo
-  # Deployment itself refuses to overcommit the host.
+  # Deployment itself refuses to overcommit the host. The restored copies need a vCPU each.
   qemu-system-x86_64 -machine q35,accel=kvm,smm=on -cpu "$cpu" -display none \
-    -smp "${FULL_CPUS:-$((2 + ${#FULL_PLATFORM} * 2))}" -m "${FULL_MEMORY:-$((4608 + ${#FULL_PLATFORM} * 7680))M}" \
+    -smp "${FULL_CPUS:-$((2 + ${#FULL_PLATFORM} * 4))}" -m "${FULL_MEMORY:-$((4608 + ${#FULL_PLATFORM} * 7680))M}" \
     -global driver=cfi.pflash01,property=secure,value=on \
     -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.ms.fd \
     -drive if=pflash,format=raw,file="$work/vm/vars.fd" \
