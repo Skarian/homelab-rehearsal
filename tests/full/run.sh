@@ -255,6 +255,7 @@ logs() {
     onhost -o ConnectTimeout=10 "timeout 90 qm guest exec $id --timeout 60 -- journalctl -b --no-pager -n 3000" 2>/dev/null |
       jq -r '."out-data" // empty' > "$work/journal-$id.log" || :
   done
+  openings > "$work/alerts.log" 2>&1 || :
   python3 - "$work" "$1" <<'PY'
 import json, pathlib, re, sys
 work, out = map(pathlib.Path, sys.argv[1:])
@@ -264,6 +265,8 @@ for rows in state.get("items", {}).values():
     for item in rows.values():
         values.update(f["value"] for f in item.get("fields", []) if f.get("type") == "CONCEALED" and len(str(f.get("value", ""))) > 7)
 wanted = [*work.glob("*.log"), *work.glob("cli/*"), *work.glob("runs/**/*"), *work.glob("vm/serial"), *work.glob("vm/*.log"),
+          # The full output of a failed Deploy is only in the private bucket.
+          *work.glob("r2/homelab-recovery/diagnostics/**/*"),
           *(work / n for n in ("results.tsv", "network.tsv", "checks.tsv", "usage", "revision", "names"))]
 for path in wanted:
     if not path.is_file():
