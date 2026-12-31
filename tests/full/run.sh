@@ -264,7 +264,7 @@ for rows in state.get("items", {}).values():
     for item in rows.values():
         values.update(f["value"] for f in item.get("fields", []) if f.get("type") == "CONCEALED" and len(str(f.get("value", ""))) > 7)
 wanted = [*work.glob("*.log"), *work.glob("cli/*"), *work.glob("runs/**/*"), *work.glob("vm/serial"), *work.glob("vm/*.log"),
-          *(work / n for n in ("results.tsv", "network.tsv", "usage", "revision", "names"))]
+          *(work / n for n in ("results.tsv", "network.tsv", "checks.tsv", "usage", "revision", "names"))]
 for path in wanted:
     if not path.is_file():
         continue
@@ -561,10 +561,16 @@ platform() {
 # Preview, copy the confirmation like an owner, then send and follow the run.
 approve() {
   local confirm
-  homelab "$@" --dry-run
-  confirm=$(tail -n 3 "$(latest)" | grep -o -- '--confirm .*')
-  homelab "$@" $confirm
-  follow "$(last_run)"
+  # Callers may handle a failure, so do not rely on errexit here.
+  homelab "$@" --dry-run && confirm=$(tail -n 3 "$(latest)" | grep -o -- '--confirm .*') &&
+    homelab "$@" $confirm && follow "$(last_run)"
+}
+# What Proxmox and the guest logged about the last request to stop or reboot a VM.
+powerlog() {
+  onhost "for f in \$(find /var/log/pve/tasks -type f -name 'UPID:*:qm*:$1:*' -printf '%T@ %p\n' | sort -n | tail -${2:-3} | cut -d' ' -f2-); do echo \"\$f\"; cat \"\$f\"; echo; done
+    journalctl --no-pager --since -20min | grep -E 'VM $1 |:$1:' | grep -v 'end task\|starting task' | tail -12" || :
+  onhost "timeout 700 qm guest exec $1 --timeout 600 -- bash -c 'journalctl --list-boots --no-pager | tail -4; for b in -1 0; do echo boot \$b; journalctl -b \$b --no-pager -o short-precise | grep -iE \"Linux version|power key|logind.*(watching|new seat|system is)|qemu-ga|guest agent|Startup finished|Reached target (shutdown|multi)\" | grep -v guest-ping | tail -25; done'" |
+    jq -r '."out-data", ."err-data" // empty' || :
 }
 power() {
   say 'Turn on power commands without a management VM and use them'
@@ -578,7 +584,7 @@ restart() {
   expect 1 vm stop experiments --dry-run
   approve vm start experiments
   # The guest is still booting. The request has to wait for it.
-  approve vm reboot experiments
+  approve vm reboot experiments || { answers 100 1500; powerlog 100; return 1; }
   answers 100
   homelab vm list
 }
@@ -770,7 +776,7 @@ saved() {
 # The scheduler records behind the backup alerts, and what the reporter made of them.
 jobs() {
   echo 'Scheduled job records in the backup VM'
-  inbackup 'date +%s; cd /var/lib/proxmox-backup/jobstates; ls -l; tail -n +1 *homelab*.json' || :
+  inbackup 'date +%s; cd /var/lib/proxmox-backup/jobstates; ls -l; tail -n +1 *homelab*.json; cd /etc/proxmox-backup; grep -nE "^[a-z0-9-]+: " verification.cfg datastore.cfg | cat -A' || :
   onhost journalctl -u homelab-report --no-pager -n 25 || :
 }
 inbackup() {
@@ -821,6 +827,7 @@ others() {
 }
 
 source tests/full/network.sh
+source tests/full/checks.sh
 stages='prepare activate boot inventory vm guest monitoring alerting power restart updates pbs backup writer saved restore retire others'
 if [[ -n $FULL_PLATFORM ]]; then
   stages='prepare activate boot inventory vm guest monitoring alerting dashboards vmbackup saved management restart updates restore repeat retire others verdict'

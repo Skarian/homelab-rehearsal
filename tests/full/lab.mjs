@@ -510,6 +510,8 @@ const commands = {
   run: ([id]) => JSON.stringify(lab.jobs[id - 1]),
   get: ([key]) => JSON.stringify(lab[key], null, 2),
   field: ([item, name]) => lab.field(item, name),
+  // Spoil the next certificate request to PATH: fault refuse|drop PATH
+  fault: ([kind, path]) => { faults.push({ kind, path }); return kind + ' the next ' + path },
   async cron() { await (await lab.mf.getWorker()).scheduled({ cron: '*/5 * * * *' }); return 'ticked' },
 }
 
@@ -530,6 +532,7 @@ http(async (req, res) => {
   res.end(JSON.stringify(reply))
 }).listen(join(work, 'tools.sock'))
 
+const faults = []
 // These two servers answer for themselves.
 const servers = { 'controlplane.tailscale.com': [httpRequest, 18080], 'acme-v02.api.letsencrypt.org': [httpsRequest, 14000] }
 const front = https({ key: readFileSync(join(work, 'tls.key')), cert: readFileSync(join(work, 'tls.pem')) }, async (req, res) => {
@@ -537,6 +540,15 @@ const front = https({ key: readFileSync(join(work, 'tls.key')), cert: readFileSy
   if (servers[host]) {
     const [request, port] = servers[host]
     const path = host.startsWith('acme') && req.url === '/directory' ? '/dir' : req.url
+    const at = host.startsWith('acme') && req.method === 'POST' ? faults.findIndex(f => req.url.startsWith(f.path)) : -1
+    if (at >= 0) {
+      const [{ kind }] = faults.splice(at, 1)
+      lab.record(`FAULT ${kind} ${req.url}`)
+      if (kind === 'drop') return res.destroy()
+      await buffer(req)
+      res.writeHead(400, { 'Content-Type': 'application/problem+json' })
+      return res.end('{"type":"urn:ietf:params:acme:error:malformed","detail":"Refused by the rehearsal","status":400}')
+    }
     return req.pipe(request({ host: '127.0.0.1', port, path, method: req.method, headers: req.headers, rejectUnauthorized: false }, reply => {
       res.writeHead(reply.statusCode, reply.headers)
       reply.pipe(res)
@@ -561,6 +573,10 @@ front.on('upgrade', (req, socket, head) => {
   server.write(head)
   for (const [from, to] of [[socket, server], [server, socket]]) from.on('error', () => to.destroy()).on('close', () => to.destroy()).pipe(to)
 })
+// Proxmox polls an order every five seconds. Node closes an idle connection after
+// five, so a request could meet a closing connection. Real servers wait longer.
+front.keepAliveTimeout = 75_000
+front.headersTimeout = 80_000
 front.listen(443, gateway)
 
 await lab.serve()

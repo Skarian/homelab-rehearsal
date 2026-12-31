@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+# Prove single product fixes in a lab that already runs. run.sh sources this file.
+#   ... dashboards vmbackup saved lostjob acmekeys   with `faults` before dashboards
+#   ... guest fill monitoring alerting dashboards vmbackup overlap saved
+#   ... dashboards management slowboot
+fact() { printf '%s\t%s\n' "$(date -u +%T)" "$*" | tee -a "$work/checks.tsv"; }
+active() { inside homelab status --json | jq -r '.data.active[]'; }
+
+# Bash ignores a failed `! command`, so say it in full.
+absent() { if active | grep -E "$1"; then echo "Unexpected alert $1" >&2; return 1; fi; }
+
+# A new lab must not report the weekly jobs. A job file lost later must raise an alert.
+lostjob() {
+  local file=/var/lib/proxmox-backup/jobstates/verificationjob-homelab.json
+  say 'Lose the record of the weekly verification and look for the alert'
+  report
+  absent '/backup/(verify|gc)$' || { fact 'A new lab reports the weekly jobs'; return 1; }
+  fact 'A new lab with a finished backup reports neither weekly job'
+  inbackup "mv $file /root/lost.json"
+  report
+  active
+  active | grep -q '/backup/verify$' || { fact 'The lost record raised NO alert'; return 1; }
+  absent '/backup/gc$'
+  fact 'The lost record raised the verification alert and only that one'
+  inbackup "mv /root/lost.json $file"
+  report
+  if active | grep -q '/backup/verify$'; then fact 'The alert stays open after the unused record returns'; else fact 'The alert closed when the record returned'; fi
+  inbackup 'proxmox-backup-manager verify-job run homelab' | tail -3
+  report
+  absent '/backup/verify$'
+  fact 'The alert closed after a successful verification'
+}
+
+# Spoil one registration and one order in the Deploy that turns on dashboards.
+faults() {
+  lab fault refuse /sign-me-up
+  lab fault drop /authZ/
+}
+faulted() {
+  say 'Look for the spoiled certificate requests and the second tries'
+  grep FAULT "$work/lab.log"
+  (( $(grep -c FAULT "$work/lab.log") == 2 ))
+  # A dropped read can also be retried inside Proxmox. Show whichever try passed.
+  onhost "qm guest exec 9101 --timeout 60 -- bash -c 'grep -hE acme /var/log/proxmox-datacenter-manager/tasks/{index,active,archive} 2>/dev/null; ls -l /etc/proxmox-datacenter-manager/acme/accounts'" | jq -r '."out-data", ."err-data" // empty'
+  fact 'Dashboards passed although one registration was refused and one order lost its connection'
+}
+
+# Register accounts with the product's own code until Proxmox makes a key that the server
+# refuses, about once in 128. Look at what is left behind before the second try.
+acmekeys() {
+  local result
+  say 'Register certificate accounts until a real key is refused'
+  { printf "cat > /root/keys.py <<'PY'\n"; cat <<'PY'
+import base64, json, os, sys, time, types
+sys.path.insert(0, "/usr/local/sbin")
+request = json.load(open("/root/keys.json"))
+product = types.ModuleType("certificates")
+exec(compile(base64.b64decode(request["source"]), "certificates.py", "exec"), product.__dict__)
+dashboard = product.Dashboard("backup")
+os.environ["HOMELAB_CLIENT"] = "127.0.0.1"
+dashboard.admin(request["password"])
+folder = "/etc/proxmox-backup/acme/accounts"
+seen = []
+def sleep(seconds):
+    if seconds == 5:
+        # Only a refused try waits five seconds.
+        listed = [a["name"] for a in dashboard.api("config/acme/account")]
+        seen.append(product.PROFILE)
+        print("REFUSED", product.PROFILE, "listed", product.PROFILE in listed, "file", product.PROFILE in os.listdir(folder), flush=True)
+    time.sleep(min(seconds, 0.5) if seconds == 2 else seconds)
+product.time = types.SimpleNamespace(time=time.time, monotonic=time.monotonic, sleep=sleep)
+end, count = time.monotonic() + 1500, 0
+while time.monotonic() < end and len(seen) < 2:
+    count += 1
+    product.PROFILE = f"probe{count}"
+    before = len(seen)
+    product.account(dashboard.api, product.DIRECTORY, "probe@example.test", request["terms"])
+    if len(seen) > before:
+        state = dashboard.api("config/acme/account/" + product.PROFILE)["account"]["status"]
+        print("RECOVERED", product.PROFILE, state, flush=True)
+print("registered", count, "refused", len(seen))
+PY
+    printf 'PY\n'
+    printf "cat > /root/keys.json <<'JSON'\n%s\nJSON\n" "$(jq -n --arg source "$(base64 -w0 platform/certificates.py)" --arg password "$(lab field 'Proxmox backup console' password)" \
+      '{$source, $password, terms: "https://letsencrypt.org/documents/LE-SA-v1.6-August-18-2025.pdf"}')"
+    printf 'python3 -B /root/keys.py; code=$?; rm /root/keys.json; exit $code\n'
+  } > "$work/keys.sh"
+  onhost "qm guest exec 9102 --timeout 1700 --pass-stdin 1 -- bash" < "$work/keys.sh" > "$work/keys.json" || return 1
+  rm "$work/keys.sh"
+  result=$(jq -r '."out-data", ."err-data" // empty' "$work/keys.json")
+  printf '%s\n' "$result" | tail -30
+  jq -e '.exitcode == 0' "$work/keys.json" >/dev/null
+  grep -q RECOVERED <<<"$result" || { fact 'No key was refused in this many tries, so this proves nothing'; return 1; }
+  if grep -E 'REFUSED.*True' <<<"$result"; then fact 'A refused registration left an account behind'; return 1; fi
+  fact "$(grep -E '^registered' <<<"$result"). Nothing was left of a refused account and the second try passed"
+}
+
+# Random data makes the first backup last through the next Deploy.
+fill() {
+  say 'Write 4 GiB of random data in the experiments VM'
+  onhost "qm guest exec 100 --timeout 900 -- dd if=/dev/urandom of=/var/tmp/fill bs=1M count=4096 conv=fsync" | jq -e '.exitcode == 0'
+}
+overlap() {
+  local from=0 attached
+  say 'Deploy while the first backup runs, and record what PBS lists'
+  # /proc/locks shows the holder without taking the lock.
+  onhost "cat > /root/watch.sh" <<'SH'
+export PBS_PASSWORD_FILE=/etc/pve/priv/storage/homelab-pbs.pw
+PBS_REPOSITORY="$(pvesh get /storage/homelab-pbs --output-format json | jq -r '.username + "@" + .server + ":" + ((.port // 8007) | tostring) + ":" + .datastore' 2>/dev/null || true)"
+[[ $PBS_REPOSITORY == *homelab ]] || PBS_REPOSITORY="root@pam!$(hostname -s)@backup.$1:443:homelab"
+export PBS_REPOSITORY
+for _ in $(seq 1 400); do
+  inode=$(stat -c %i /run/homelab-vm-backup.lock 2>/dev/null)
+  held=free; grep -q ":$inode " /proc/locks && held=held
+  printf '%s\t%s\t%s\n' "$(date -u +%T)" "$held" "$(timeout 20 proxmox-backup-client snapshot list --ns "$(hostname -s)" --output-format json 2>&1 | tr '\n' ' ')"
+  sleep 4
+done
+SH
+  onhost "systemd-run --unit=watch-backup sh -c 'bash /root/watch.sh $domain > /root/watch.tsv'"
+  sleep 10; onhost "tail -1 /root/watch.tsv"
+  # A background shell still stops at its first error.
+  feature power '' '' &
+  wait $! || from=$?
+  onhost "systemctl stop watch-backup; cat /root/watch.tsv" > "$work/watch.log"
+  echo 'Distinct lists while the lock was held, and after'
+  cut -f2,3 "$work/watch.log" | uniq -c | cut -c1-900
+  grep -hE ' run [0-9]+ .*(Register the fleet|completed)' "$work/lab.log" | tail -3
+  attached=$(grep -hE ' run [0-9]+ success Register the fleet' "$work/lab.log" | tail -1 | cut -c12-19)
+  awk -F'\t' -v t="$attached" '$1 <= t {line=$0} END {print "Last sample before registration ended at " t ": " line}' "$work/watch.log" | cut -c1-900
+  if awk -F'\t' -v t="$attached" '$1 <= t {held=$2} END {exit held != "held"}' "$work/watch.log"; then fact "Deploy passed registration at $attached while the backup lock was held"; else
+    fact 'The backup had already ended at registration, so this proves nothing'; return 1; fi
+  return $from
+}
+
+# Boot the guest slowly, as a busy or weak host does, then ask for a reboot.
+slowboot() {
+  local limit
+  for limit in 0.3 0.15 0.08; do
+    say "Reboot the VM soon after a start with $limit of one CPU"
+    if [[ $(onhost qm status 100) != *stopped ]]; then approve vm stop experiments; fi
+    onhost "qm set 100 --cpulimit $limit"
+    approve vm start experiments
+    if approve vm reboot experiments; then fact "limit $limit: the reboot passed"; else fact "limit $limit: the reboot FAILED"; fi
+    onhost "qm status 100 --verbose | grep -E '^(status|uptime)'; qm guest cmd 100 ping && echo 'The guest agent answers now' || :"
+    cat "$work/runs/$(last_run)"/*/*'request power once.txt' | tail -12
+    # Give the CPU back so that the guest can finish booting and show its journal.
+    onhost "qm set 100 --delete cpulimit"
+    answers 100 900
+    powerlog 100 2
+  done
+}
