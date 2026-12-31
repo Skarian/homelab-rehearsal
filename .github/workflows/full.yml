@@ -16,14 +16,18 @@ concurrency:
 
 jobs:
   lab:
+    name: lab (${{ matrix.lane }})
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     strategy:
       fail-fast: false
       matrix:
-        lane: [1, 2]
+        include:
+          - {lane: installer, net: installer, stages: prepare activate boot}
+          - {lane: firstboot, net: firstboot, stages: prepare activate boot}
+          - {lane: running, net: "", stages: prepare activate boot inventory vm guest monitoring alerting netidle netblip netdeploy}
     env:
-      FULL_PLATFORM: "1"
+      NET_INSTALL: ${{ matrix.net }}
       FULL_WORK: /home/runner/full/lab
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -52,7 +56,7 @@ jobs:
           npm ci --prefix cli
           npm ci --prefix enroll
       - name: Run the whole lab
-        run: bash tests/full/run.sh
+        run: bash tests/full/run.sh ${{ matrix.stages }}
       - name: Copy the logs without credentials
         if: always()
         run: |
