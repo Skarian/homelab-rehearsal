@@ -549,8 +549,8 @@ const front = https({ key: readFileSync(join(work, 'tls.key')), cert: readFileSy
 })
 // Tailscale clients switch protocols for the control connection and the relay.
 front.on('upgrade', (req, socket, head) => {
-  if (req.headers.host !== 'controlplane.tailscale.com') return socket.destroy()
-  const server = connect(servers[req.headers.host][1], '127.0.0.1')
+  if (req.headers.host.split(':')[0] !== 'controlplane.tailscale.com') return socket.destroy()
+  const server = connect(18080, '127.0.0.1')
   const lines = [`${req.method} ${req.url} HTTP/1.1`]
   for (let i = 0; i < req.rawHeaders.length; i += 2) lines.push(req.rawHeaders[i] + ': ' + req.rawHeaders[i + 1])
   server.write(lines.join('\r\n') + '\r\n\r\n')
