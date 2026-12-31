@@ -27,6 +27,7 @@ child.stdout.on('data', chunk => {
 child.on('close', code => {
   clearTimeout(timer)
   if (rest.length) console.error('Never asked: ' + rest[0])
-  process.exitCode = code || (rest.length ? 1 : 0)
+  process.exitCode = code ?? 1
+  if (rest.length) process.exitCode ||= 1
   child.stdin.destroy()
 })

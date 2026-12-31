@@ -229,11 +229,11 @@ stop() {
 # leave their values and every private key out anyway.
 logs() {
   # The journals explain what a retry hides.
-  local id units
-  for id in 0 9101 9102; do
-    units=(journalctl -b -p "$([[ $id == 0 ]] && echo warning || echo info)" --no-pager -n 3000)
-    [[ $id == 0 ]] || units=(qm guest exec "$id" --timeout 60 -- "${units[@]}")
-    timeout 90 "$0" onhost "${units[@]}" 2>/dev/null | { [[ $id == 0 ]] && cat || jq -r '."out-data" // empty'; } > "$work/journal-$id.log" || :
+  local id
+  onhost -o ConnectTimeout=10 'timeout 60 journalctl -b -p notice --no-pager -n 3000' > "$work/journal-$host.log" 2>/dev/null || :
+  for id in 9101 9102; do
+    onhost -o ConnectTimeout=10 "timeout 90 qm guest exec $id --timeout 60 -- journalctl -b --no-pager -n 3000" 2>/dev/null |
+      jq -r '."out-data" // empty' > "$work/journal-$id.log" || :
   done
   python3 - "$work" "$1" <<'PY'
 import json, pathlib, re, sys
@@ -463,7 +463,7 @@ guest() {
   [[ $(onhost qm guest exec "$id" -- ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | jq -r '."out-data"' | cut -d' ' -f2) == "$(ssh-keygen -lf "$work/guest-key" | cut -d' ' -f2)" ]]
   cat "$work/guest-key" >> "$work/owner/.ssh/known_hosts"
   printf 'Host experiments\n  HostName %s\n  User debian\n  IdentityFile %s\n' "$ip" "$work/owner/.ssh/id_ed25519" > "$work/owner/.ssh/config"
-  owner 'vm ssh experiments' 'debian@experiments' 'id -un; sudo -n true && echo sudo works\r' 'sudo works' 'exit\r'
+  owner 'vm ssh experiments' 'debian@experiments' 'id -un; sudo -n true && echo sudo" "works\r' 'sudo works' 'exit\r'
 }
 
 monitoring() {
@@ -569,7 +569,7 @@ trusted() {
   local id=$1 role=$2
   say "Trust the test certificate authorities in the $role VM"
   onhost "until qm guest cmd $id ping 2>/dev/null; do sleep 2; done"
-  onhost qm guest exec "$id" --pass-stdin 1 -- bash < "$work/trust.sh" | jq -e '.exitcode == 0'
+  onhost qm guest exec "$id" --timeout 300 --pass-stdin 1 -- bash < "$work/trust.sh" | jq -e '.exitcode == 0'
 }
 # Place a VM through the CLI's pull request, then run the same command again.
 feature() {
@@ -599,7 +599,7 @@ vmbackup() {
 }
 management() {
   feature power '' ''
-  homelab status --live --allow-vaults
+  homelab status --live
   approve vm stop experiments
 }
 repeat() {
