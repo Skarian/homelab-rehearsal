@@ -21,9 +21,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [1, 2, 3, 4]
+        include:
+          - {lane: running-1, net: "", stages: prepare activate boot inventory vm guest monitoring alerting dashboards vmbackup saved netidle netblip netdeploy}
+          - {lane: running-2, net: "", stages: prepare activate boot inventory vm guest monitoring alerting dashboards vmbackup saved netidle netblip netdeploy}
+          - {lane: installer, net: installer, stages: prepare activate boot inventory vm guest monitoring alerting dashboards}
+          - {lane: firstboot, net: firstboot, stages: prepare activate boot inventory vm guest monitoring alerting dashboards}
     env:
       FULL_PLATFORM: "1"
+      # The normal lab uses all four virtual CPUs. The network tests create two more VMs.
+      FULL_CPUS: "6"
+      NET_INSTALL: ${{ matrix.net }}
       FULL_WORK: /home/runner/full/lab
     steps:
       # No guest VM started on one of these machines has ever come up: it spins or idles
@@ -62,7 +69,7 @@ jobs:
           npm ci --prefix cli
           npm ci --prefix enroll
       - name: Run the whole lab
-        run: bash tests/full/run.sh
+        run: bash tests/full/run.sh ${{ matrix.stages }}
       - name: Copy the logs without credentials
         if: always() && hashFiles('tests/full/run.sh') != ''
         run: |

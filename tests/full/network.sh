@@ -76,6 +76,7 @@ netidle() {
 
 publish_log() { cat "$work/runs/$run"/*/*'Publish enrollment and deploy.txt' 2>/dev/null; }
 creating() { publish_log | grep "[.]$1: Still creating" >/dev/null; }
+creating_or_over() { creating "$1" || [[ $(lab run "$run" | jq -r .status) == completed ]]; }
 # Create a VM and cut the network while Terraform waits for it.
 lose_deploy() {
   local name=$1 seconds=$2 from locks state
@@ -83,7 +84,8 @@ lose_deploy() {
     sed "s/experiments/$name/g; s/dedicated = 1024/dedicated = 512/" > "$work/$name.tf"
   { echo; cat "$work/$name.tf"; } >> "$work/config/terraform/hosts/$host.tf"
   commit "Add $name"
-  await 900 "Terraform to start creating $name" creating "$name"
+  await 900 "Terraform to start creating $name" creating_or_over "$name"
+  creating "$name" || { echo "Deploy $run ended before it created $name"; publish_log | tail -30; return 1; }
   cable false
   from=$SECONDS
   while state=$(lab run "$run" | jq -r .status) && [[ $state != completed ]] && (( SECONDS - from < seconds )); do sleep 5; done
@@ -92,7 +94,7 @@ lose_deploy() {
   back
   follow "$run" success 3600 && note "Deploy $run passed" || note "Deploy $run FAILED"
   publish_log | grep -v 'Still creating' | tail -40
-  observe logs --run "$run"
+  observe logs --run "$run" --allow-providers
   guests
   leftovers "$name"
   if [[ $(lab run "$run" | jq -r .conclusion) != success ]]; then again "$name"; fi
@@ -112,7 +114,7 @@ again() {
   if follow "$run" success 5400; then note "A plain new Deploy $run recovered it"; else
     note "A plain new Deploy $run did NOT recover it"
     publish_log | grep -v 'Still creating' | tail -60
-    observe logs --run "$run"
+    observe logs --run "$run" --allow-providers
   fi
   leftovers "$1"
 }
