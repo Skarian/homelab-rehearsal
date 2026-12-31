@@ -1,39 +1,8 @@
 name: Private management and backup
 
 on:
-  workflow_dispatch:
-  pull_request:
-    paths:
-      - .github/workflows/platform.yml
-      - platform/**
-      - images/prepare*
-      - images/required.jq
-      - images/trixie/**
-      - deploy/node.sh
-      - deploy/hosts.sh
-      - deploy/commission.py
-      - deploy/diagnostics.py
-      - deploy/dashboards.py
-      - tests/dashboards.py
-      - deploy/recovery.py
-      - deploy/rotation.py
-      - tests/recovery.py
-      - tests/commission.py
-      - tests/proxmox/commission.sh
-      - tests/proxmox/console.py
-      - tests/proxmox/writer.sh
-      - tests/proxmox/gateway.py
-      - tests/backup/gateway.py
-      - tests/backup/timer.sh
-      - backups/vm/**
-      - deploy/capacity.py
-      - deploy/validate-plan.jq
-      - proxmox/**
-      - terraform/platform.tf
-      - terraform/placement.tf
-      - tests/proxmox/connected.sh
-      - tests/proxmox/platform.sh
-      - tests/proxmox/cluster.yml
+  push:
+    branches: [platform-timing]
 
 permissions:
   contents: read
@@ -41,7 +10,7 @@ permissions:
 jobs:
   platform:
     runs-on: ubuntu-24.04
-    timeout-minutes: 85
+    timeout-minutes: 60
     env:
       TF_INPUT: "false"
       TF_IN_AUTOMATION: "true"

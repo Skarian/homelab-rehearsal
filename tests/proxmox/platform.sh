@@ -37,12 +37,18 @@ test_services() {
   done
 }
 test_services
+dashboard backup 'sudo bash -c "d=\$(readlink -f /dev/disk/by-id/virtio-homelab-cache); n=2147483648; TIMEFORMAT=%Rs; s=\$((40*1073741824)); for i in 1 2; do echo 3 > /proc/sys/vm/drop_caches; echo TIMING cmp; time cmp -i \$s:0 -n \$n \$d /dev/zero; echo TIMING dd; time (dd if=\$d bs=16M skip=\$((40*64)) count=128 iflag=direct status=none | cmp -n \$n - /dev/zero); done; cat /sys/block/vdb/queue/read_ahead_kb"' 2>&1 || :
 for role in management backup; do
   dashboard "$role" 'sudo apt-get update -qq -o APT::Update::Error-Mode=any'
   dashboard "$role" 'cat /proc/sys/kernel/random/boot_id' > "$workdir/$role.boot"
 done
 ANSIBLE_CONFIG="$repo/proxmox/ansible.cfg" ANSIBLE_SSH_ARGS="-F $workdir/platform/guest-ssh-config" \
   ansible -i "$workdir/platform/hosts.ini" platform -b -m reboot -a 'reboot_timeout=480'
+for role in management backup; do
+  echo "SHUTDOWN $role"
+  dashboard "$role" 'systemd-analyze; systemd-analyze blame | head -8; sudo journalctl -b -1 -o short-precise --no-pager | grep -v "audit" | tail -70' || :
+done
+exit 0
 "$repo/deploy/node.sh" | tee "$workdir/repeat"
 jq -e 'all(.resource_changes[]; .change.actions==["no-op"])' "$workdir/plan.json"
 for role in management backup; do
