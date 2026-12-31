@@ -297,3 +297,36 @@ SH
     { fact 'The agent was not silent at all four requests, so this proves nothing'; return 1; }
   fact "The Deploy passed although the agent was silent at four requests. It logged $(grep -c 'Trying again' <<<"$found") retries"
 }
+
+# Drop port 22 to the host for 40 seconds while a Deploy configures the host reports.
+dropssh() {
+  local number address packets status=0 rule deadline
+  say 'Deploy while SSH to the host is lost for 40 seconds'
+  address=$(inside getent ahostsv4 $host.$domain | awk 'NR == 1 {print $1}')
+  [[ $address == 100.64.* ]]
+  rule=(OUTPUT -d "$address" -p tcp --dport 22)
+  inside curl -fsS -H 'Authorization: Bearer fixture-gh' -H 'Content-Type: application/json' -d '{"ref":"main","inputs":{}}' \
+    https://api.github.com/repos/owner/homelab/actions/workflows/deploy.yml/dispatches
+  number=$(last_run)
+  deadline=$((SECONDS+1500))
+  until grep -rqs 'Configuring host reports' "$work/runs/$number"; do
+    (( SECONDS < deadline )) || { echo 'Gave up waiting for the Deploy to configure host reports' >&2; return 1; }
+    sleep 0.2
+  done
+  # The first rule counts new connections. The second drops the open ones too.
+  sudo iptables -I "${rule[@]}" -j DROP
+  sudo iptables -I "${rule[@]}" --syn -j DROP
+  echo "$(date -u +%T) port 22 on $address dropped"
+  sleep 40
+  sudo iptables -nvxL OUTPUT | grep 'dpt:22'
+  packets=$(sudo iptables -nvxL OUTPUT | awk '/dpt:22/ && /flags/ {print $1; exit}')
+  sudo iptables -D "${rule[@]}" --syn -j DROP
+  sudo iptables -D "${rule[@]}" -j DROP
+  echo "$(date -u +%T) port 22 open again. $packets connection requests were dropped"
+  follow "$number" || status=$?
+  grep -rhE 'Configuring host reports|UNREACHABLE|timed out|unreachable=' "$work/runs/$number" | tail -n 12
+  tail -n 12 "$work/tailscaled.log"
+  (( status == 0 )) || { fact 'The Deploy FAILED after SSH was lost for 40 seconds'; return 1; }
+  (( packets > 0 )) || { fact 'No new connection was tried during the loss, so this proves nothing'; return 1; }
+  fact "The Deploy passed although SSH was lost for 40 seconds and $packets connection requests were dropped"
+}
