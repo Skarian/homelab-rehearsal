@@ -26,7 +26,8 @@ jobs:
       FULL_PLATFORM: "1"
       FULL_WORK: /home/runner/full/lab
     steps:
-      # Every guest VM started on one of these machines has stopped answering at 100% CPU.
+      # No guest VM started on one of these machines has ever come up: it spins or idles
+      # without answering.
       # This fails the lane: nothing was tested.
       - name: Stop on an Intel machine under Hyper-V
         run: |

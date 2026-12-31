@@ -250,6 +250,7 @@ logs() {
   # The journals explain what a retry hides.
   local id
   onhost -o ConnectTimeout=10 'timeout 60 journalctl -b -p notice --no-pager -n 3000' > "$work/journal-$host.log" 2>/dev/null || :
+  onhost -o ConnectTimeout=10 'timeout 60 journalctl -u homelab-report --no-pager -n 400' > "$work/journal-report.log" 2>/dev/null || :
   for id in 9101 9102; do
     onhost -o ConnectTimeout=10 "timeout 90 qm guest exec $id --timeout 60 -- journalctl -b --no-pager -n 3000" 2>/dev/null |
       jq -r '."out-data" // empty' > "$work/journal-$id.log" || :
@@ -618,7 +619,29 @@ updates() {
   report
   homelab status
   if [[ -n $FULL_PLATFORM ]]; then appliances; fi
+  healthy
+}
+# A new lab must end up healthy. If only the weekly backup jobs are reported as
+# failed, record that, run them once as docs/monitoring.md says and go on, so
+# that the later stages are still tested. `verdict` then fails the whole run.
+healthy() {
+  local status=0 active
+  homelab health || status=$?
+  (( status )) || return 0
+  active=$(inside homelab status --json | jq -r '.data.active[]')
+  printf 'Active alerts\n%s\n' "$active"
+  [[ -n $FULL_PLATFORM && -n $active ]] && ! grep -qvE '/backup/(verify|gc)$' <<<"$active" || return "$status"
+  jobs
+  echo 'FAILED CHECK: a new lab reports weekly backup jobs as failed'
+  printf 'failed\thealth reports %s in a new lab\n' "$(paste -sd' ' <<<"$active")" >> "$work/results.tsv"
+  inbackup 'proxmox-backup-manager verify-job run homelab; proxmox-backup-manager garbage-collection start homelab' | tail -20
+  jobs
+  report
   homelab health
+}
+verdict() {
+  say 'Look for checks that failed along the way'
+  ! grep '^failed' "$work/results.tsv"
 }
 # homelab health names a command for hosts only. Record the platform VMs with
 # pending updates as a failed check, then install the updates by hand so that
@@ -740,6 +763,18 @@ saved() {
   homelab backup list
   homelab backup history
   homelab status
+  jobs
+}
+# The scheduler records behind the backup alerts, and what the reporter made of them.
+jobs() {
+  echo 'Scheduled job records in the backup VM'
+  inbackup 'date +%s; cd /var/lib/proxmox-backup/jobstates; ls -l; tail -n +1 *homelab*.json' || :
+  onhost journalctl -u homelab-report --no-pager -n 25 || :
+}
+inbackup() {
+  onhost "qm guest exec 9102 --timeout 900 --pass-stdin 1 -- bash" <<<"$1" > "$work/inbackup.json" || return 1
+  jq -r '."out-data", ."err-data" // empty' "$work/inbackup.json"
+  jq -e '.exitcode == 0' "$work/inbackup.json" >/dev/null
 }
 restore() {
   say 'Restore the VM as an isolated copy, directly and through a prepared request'
@@ -786,7 +821,7 @@ others() {
 source tests/full/network.sh
 stages='prepare activate boot inventory vm guest monitoring alerting power restart updates pbs backup writer saved restore retire others'
 if [[ -n $FULL_PLATFORM ]]; then
-  stages='prepare activate boot inventory vm guest monitoring alerting dashboards vmbackup saved management restart updates restore repeat retire others'
+  stages='prepare activate boot inventory vm guest monitoring alerting dashboards vmbackup saved management restart updates restore repeat retire others verdict'
 fi
 if [[ ${1:-} == logs ]]; then logs "$2"; exit; fi
 for stage in "${@:-$stages}"; do for step in $stage; do "$step"; done; done
