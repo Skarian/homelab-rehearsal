@@ -18,6 +18,7 @@ on:
       - config/validate-hosts.jq
       - images/**
       - tests/template.sh
+      - tests/guest-agent.sh
       - backups/**
       - deploy/**
       - proxmox/api-token.sh
@@ -33,6 +34,7 @@ on:
       - tests/validate-plan.sh
       - tests/capacity.py
       - tests/retire.py
+      - tests/unfinished.py
       - backups/vm/backup.py
       - .github/workflows/inventory.yml
       - .github/workflows/power.yml
@@ -62,6 +64,7 @@ jobs:
       - run: for script in deploy/*.sh platform/*.sh proxmox/api-token.sh tests/live/*.sh; do bash -n "$script" || exit 1; done
       - run: bash tests/validate-plan.sh
       - run: bash tests/template.sh
+      - run: bash tests/guest-agent.sh
       - run: bash tests/live/guards.sh
       - run: bash tests/preflight.sh
       - run: bash tests/production-config.sh
@@ -81,5 +84,6 @@ jobs:
       - run: python3 -B tests/commission.py
       - run: python3 -B tests/power.py
       - run: python3 -B tests/retire.py
+      - run: python3 -B tests/unfinished.py
       - run: python3 -B tests/dashboards.py
       - run: bash tests/deploy-hosts.sh
