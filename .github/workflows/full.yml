@@ -21,7 +21,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [1, 2, 3, 4, 5, 6, 7, 8]
+        include:
+          - {lane: all-4, stages: prepare activate boot inventory vm guest monitoring alerting dashboards vmbackup saved management restart updates restore repeat retiring}
+          - {lane: repeat-1, stages: prepare activate boot inventory vm guest monitoring alerting dashboards vmbackup saved repeat retiring}
+          - {lane: power-1, stages: prepare activate boot inventory vm guest monitoring alerting dashboards vmbackup saved management restart retiring}
+          - {lane: updates-7, stages: prepare activate boot inventory vm guest monitoring alerting dashboards vmbackup saved management restart updates retiring}
+          - {lane: all-5, stages: prepare activate boot inventory vm guest monitoring alerting dashboards vmbackup saved management restart updates restore repeat retiring}
+          - {lane: repeat-2, stages: prepare activate boot inventory vm guest monitoring alerting dashboards vmbackup saved repeat retiring}
+          - {lane: power-2, stages: prepare activate boot inventory vm guest monitoring alerting dashboards vmbackup saved management restart retiring}
+          - {lane: updates-8, stages: prepare activate boot inventory vm guest monitoring alerting dashboards vmbackup saved management restart updates retiring}
+          - {lane: all-6, stages: prepare activate boot inventory vm guest monitoring alerting dashboards vmbackup saved management restart updates restore repeat retiring}
+          - {lane: all-7, stages: prepare activate boot inventory vm guest monitoring alerting dashboards vmbackup saved management restart updates restore repeat retiring}
     env:
       FULL_PLATFORM: "1"
       FULL_WORK: /home/runner/full/lab
@@ -67,7 +77,7 @@ jobs:
           npm ci --prefix cli
           npm ci --prefix enroll
       - name: Run the whole lab
-        run: bash tests/full/run.sh
+        run: bash tests/full/run.sh ${{ matrix.stages }}
       - name: Copy the logs without credentials
         if: always() && hashFiles('tests/full/run.sh') != ''
         run: |

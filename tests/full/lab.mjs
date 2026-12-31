@@ -396,7 +396,11 @@ class Lab extends Providers {
       return respond(host === 'api.cloudflare.com' ? { success: false, errors: [{ code: 10000, message: error.message }] } : { message: error.message }, error.status ?? 500)
     }
   }
-  field(item, name) { return readField(this.item(0, item), name) }
+  // Console logins are in the recovery vault, after the deployment vault.
+  field(item, name) {
+    const found = this.vaults.map((_, i) => this.item(i, item)).find(Boolean)
+    return readField(found, name)
+  }
   headscale(...args) {
     return execFileSync(join(work, 'cache/bin/headscale'), ['-c', join(work, 'headscale.yaml'), '-o', 'json', ...args], { encoding: 'utf8' })
   }
