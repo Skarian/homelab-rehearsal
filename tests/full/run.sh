@@ -20,6 +20,7 @@ work=$FULL_WORK cache=$FULL_WORK-cache
 export FULL_TERRAFORM
 domain=example.test host=node01 lan=10.99.0
 export FULL_PLATFORM=${FULL_PLATFORM:+1}
+NET_INSTALL=${NET_INSTALL:-}
 export FULL_NAMES='api.github.com api.cloudflare.com api.tailscale.com tailscale.com controlplane.tailscale.com acme-v02.api.letsencrypt.org www.googleapis.com oauth2.googleapis.com'
 passphrase=disposable-test-passphrase
 trap 'echo "FAILED line $LINENO: $BASH_COMMAND" >&2' ERR
@@ -263,7 +264,7 @@ for rows in state.get("items", {}).values():
     for item in rows.values():
         values.update(f["value"] for f in item.get("fields", []) if f.get("type") == "CONCEALED" and len(str(f.get("value", ""))) > 7)
 wanted = [*work.glob("*.log"), *work.glob("cli/*"), *work.glob("runs/**/*"), *work.glob("vm/serial"), *work.glob("vm/*.log"),
-          *(work / n for n in ("results.tsv", "usage", "revision", "names"))]
+          *(work / n for n in ("results.tsv", "network.tsv", "usage", "revision", "names"))]
 for path in wanted:
     if not path.is_file():
         continue
@@ -275,6 +276,9 @@ for path in wanted:
     target = out / path.relative_to(work)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(text)
+for path in work.glob("vm/*.png"):
+    (out / "vm").mkdir(parents=True, exist_ok=True)
+    (out / "vm" / path.name).write_bytes(path.read_bytes())
 PY
 }
 package() {
@@ -412,10 +416,11 @@ joined() {
   while (( SECONDS < deadline )); do
     kill -0 "$(cat "$work/vm/pid")"
     current=$(status)
+    disturb "$current"
     if [[ $(jq -c 'del(.lastSeen)' <<<"$current") != "$previous" ]]; then
       previous=$(jq -c 'del(.lastSeen)' <<<"$current"); echo "$(date -u +%T) $previous"
     fi
-    if (( $(jq -r '.retries.count // 0' <<<"$current") > 2 )); then homelab logs --lab --allow-providers --allow-vaults; return 1; fi
+    if [[ -z ${NET_INSTALL:-} ]] && (( $(jq -r '.retries.count // 0' <<<"$current") > 2 )); then homelab logs --lab --allow-providers --allow-vaults; return 1; fi
     run=$(jq -r '.run // empty' <<<"$current")
     if [[ -n $run ]]; then
       # Unplug the USB drive. Its image needs the disk space of this machine.
@@ -434,8 +439,9 @@ PY
       follow "$run"
       return
     fi
-    sleep 10
+    sleep $((${#NET_INSTALL} ? 2 : 10))
   done
+  screen never-joined
   echo 'The host never joined' >&2; return 1
 }
 
@@ -582,7 +588,7 @@ report() {
   local deadline=$((SECONDS+900))
   until onhost systemctl start homelab-report.service && lab cron >/dev/null &&
     [[ -z ${FULL_PLATFORM:-} || $(inside homelab status --json | jq -r '[.data.active[] | select(endswith("/offline"))] | length') == 0 ]]; do
-    (( SECONDS < deadline )) || break
+    (( SECONDS < deadline )) || { echo 'Gave up waiting for a report without offline machines' >&2; return 1; }
     sleep 10
   done
 }
@@ -596,7 +602,37 @@ updates() {
   reboot
   report
   homelab status
+  if [[ -n $FULL_PLATFORM ]]; then appliances; fi
   homelab health
+}
+# homelab health names a command for hosts only. Record the platform VMs with
+# pending updates as a failed check, then install the updates by hand so that
+# the later stages still run.
+appliances() {
+  local state name role id
+  state=$(inside homelab status --json | jq -r '.data.active[] | select(test("/(management|backup)/security$"))')
+  [[ -n $state ]] || { echo 'No platform VM has pending security updates'; return; }
+  homelab health || :
+  while IFS=/ read -r name role _; do
+    if ! grep -E 'apt-get|ssh ' "$(latest)" | grep -q "$role"; then
+      echo "PRODUCT GAP: homelab health reports security updates for the $role VM and gives no command for them"
+      printf 'gap\t%s\n' "health gives no update command for the $role VM" >> "$work/results.tsv"
+    fi
+    id=$([[ $role == management ]] && echo 9101 || echo 9102)
+    echo "Install the Debian security updates in VM $id by hand"
+    onhost qm guest exec "$id" --timeout 1500 --pass-stdin 1 -- bash > "$work/upgrade-$role.json" <<'SCRIPT'
+set -e
+export DEBIAN_FRONTEND=noninteractive
+apt-get -q update
+# A full upgrade would also move the Proxmox packages that Deploy pins.
+apt-get -s dist-upgrade | awk '/^Inst / && /Debian-Security/ {print $2}' | sort -u > /tmp/security
+xargs -r -a /tmp/security apt-get -q -y -o Dpkg::Options::=--force-confold install --only-upgrade
+wc -l /tmp/security
+SCRIPT
+    jq -r '."out-data", ."err-data" // empty' "$work/upgrade-$role.json" | tail -5
+    jq -e '.exitcode == 0' "$work/upgrade-$role.json" >/dev/null
+  done <<<"$state"
+  report
 }
 
 trusted() {
@@ -732,9 +768,10 @@ others() {
   homelab enrollment status --allow-providers --allow-vaults
 }
 
+source tests/full/network.sh
 stages='prepare activate boot inventory vm guest monitoring alerting power restart updates pbs backup writer saved restore retire others'
 if [[ -n $FULL_PLATFORM ]]; then
-  stages='prepare activate boot inventory vm guest monitoring alerting dashboards vmbackup management restart saved updates restore repeat retire others'
+  stages='prepare activate boot inventory vm guest monitoring alerting dashboards vmbackup saved management restart updates restore repeat retire others'
 fi
 if [[ ${1:-} == logs ]]; then logs "$2"; exit; fi
 for stage in "${@:-$stages}"; do for step in $stage; do "$step"; done; done
