@@ -66,7 +66,7 @@ netidle() {
   if [[ $(grep -E '^[0-9a-f-]{36}$' <<<"$before") == $(grep -E '^[0-9a-f-]{36}$' <<<"$after") ]]; then note 'The host kept running'; else note 'The host REBOOTED'; fi
   beats
   local from=$SECONDS
-  until lab cron >/dev/null; [[ $(inside homelab status --json | jq '[.data.active[] | select(endswith("/offline"))] | length') == 0 ]]; do
+  until lab cron >/dev/null; present; do
     (( SECONDS - from < 1200 )) || { note 'Offline alerts are still open 20 minutes after the network returned'; return 1; }
     sleep 15
   done
@@ -120,6 +120,86 @@ again() {
 }
 netblip() { say 'Lose the network for one minute during a Deploy that creates a VM'; lose_deploy netblip 60; }
 netdeploy() { say 'Lose the network during a Deploy that creates a VM until the Deploy ends'; lose_deploy netlong 2700; }
+
+# Cut the network at an exact point of a VM creation, read from the config on the host:
+#   clone   Proxmox still copies the template and holds the clone lock
+#   copied  the copy is complete, but Terraform has not seen that yet, so its state lacks the VM
+#   setup   Terraform has recorded the new VM and changes it before its first start
+# The host closes its API port itself at that moment, because the cable follows a second later.
+cut_create() {
+  local name=$1 phase=$2 id=101 waiter state from=$SECONDS want
+  onhost "test ! -e /etc/pve/qemu-server/$id.conf" || { echo "VM $id already exists" >&2; return 1; }
+  case $phase in
+    clone) want='[[ $c == *"lock: clone"* ]]' ;;
+    copied) want='[[ -n $c && $c != *"lock:"* ]]' ;;
+    setup) want='[[ $c != *"lock:"* && $c == *"memory: 512"* ]]' ;;
+  esac
+  onhost "for ((i = 0; i < 9000; i++)); do c=\$(cat /etc/pve/qemu-server/$id.conf 2>/dev/null); if $want; then iptables -I INPUT -p tcp --dport 8006 -j DROP; exit 0; fi; sleep 0.1; done; exit 1" < /dev/null & waiter=$!
+  sed -n '/^resource/,/^}/p' "$work/config/terraform/hosts/$host.tf" | awk '/^resource/ {n++} n == 1' |
+    sed "s/experiments/$name/g; s/dedicated = 1024/dedicated = 512/" > "$work/$name.tf"
+  { echo; cat "$work/$name.tf"; } >> "$work/config/terraform/hosts/$host.tf"
+  commit "Add $name"
+  wait $waiter || { note "VM $id never reached the $phase phase within 15 minutes"; publish_log | tail -30; return 1; }
+  cable false
+  from=$SECONDS
+  while state=$(lab run "$run" | jq -r .status) && [[ $state != completed ]] && (( SECONDS - from < 2700 )); do sleep 5; done
+  note "The Deploy was $state $((SECONDS - from)) seconds after the cut in the $phase phase"
+  cable true
+  back
+  onhost 'iptables -D INPUT -p tcp --dport 8006 -j DROP'
+  if follow "$run"; then note "Deploy $run passed in spite of the cut, so this proves nothing"; return 1; fi
+  note "Deploy $run failed, as expected"
+  publish_log | grep -v 'Still creating' | tail -12
+  private "$run"
+  machine $id
+  leftovers "$name"
+}
+private() { grep -hE -A6 '^Error|Error:|taint|Nothing was deleted|did not finish creating|unfinished' "$work"/r2/homelab-recovery/diagnostics/"$1"-*/deploy.log | tail -n 40 || :; }
+machine() {
+  echo "What Proxmox holds for VM $1"
+  onhost "qm config $1 | grep -v cipassword; qm status $1; pvesh get /nodes/\$(hostname)/tasks --vmid $1 --source all --output-format json-pretty; echo 'Clone tasks belong to the template'; pvesh get /nodes/\$(hostname)/tasks --source all --limit 25 --output-format json | grep -oE 'UPID:[^\"]+'" || :
+}
+settled() { [[ $(onhost "qm list" | awk -v n="$1" '$2 == n {print $1, $3}') == "$2" && $(jq -r --arg n "$1" '[.resources[] | select(.name == $n) | .instances[].attributes.vm_id] | join(" ")' "$work/r2/homelab-state/production/$host/terraform.tfstate") == "${2% *}" ]]; }
+netsetup() {
+  say 'Lose the network while a new VM is set up, then run one plain Deploy'
+  cut_create netsetup setup
+  again netsetup
+  publish_log | grep -E 'never finished or started|partly created' || :
+  machine 101
+  settled netsetup '101 running' || { fact 'One plain Deploy did NOT leave one running VM 101 that matches the state'; return 1; }
+  fact 'One plain Deploy recovered a VM that was cut off during its setup'
+}
+nethand() {
+  say 'Lose the network while a new VM is set up, start that VM by hand, then run Deploy'
+  cut_create nethand setup
+  onhost 'qm start 101; sleep 5; qm status 101'
+  again nethand
+  private "$run"
+  machine 101
+  [[ $(lab run "$run" | jq -r .conclusion) == failure ]] || { fact 'Deploy went on although the VM had been started'; return 1; }
+  [[ $(onhost 'qm list' | awk '$2 == "nethand" {print $1, $3}') == '101 running' ]] || { fact 'The VM that was started by hand was NOT kept'; return 1; }
+  private "$run" | grep -q 'It is running' || { fact 'The VM was kept, but Deploy stopped for another reason'; return 1; }
+  fact 'Deploy stopped and kept a VM that was started by hand'
+}
+# These two only observe.
+netcopied() {
+  say 'Lose the network when the copy is complete but not yet in the Terraform state'
+  cut_create netcopied copied
+  again netcopied
+  private "$run"
+  machine 101
+  onhost 'qm list'
+  fact "After a cut before Terraform recorded the VM, the plain Deploy ended as $(lab run "$run" | jq -r .conclusion)"
+}
+netclone() {
+  say 'Lose the network while Proxmox still clones the template'
+  cut_create netclone clone
+  again netclone
+  private "$run"
+  machine 101
+  onhost 'qm list'
+  fact "After a cut during the clone, the plain Deploy ended as $(lab run "$run" | jq -r .conclusion)"
+}
 
 # joined calls this with the enrollment status of the host.
 disturb() {
