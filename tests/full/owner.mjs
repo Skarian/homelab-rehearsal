@@ -5,8 +5,13 @@ import { stripVTControlCharacters } from 'node:util'
 
 const [command, ...rest] = process.argv.slice(2)
 const child = spawn('script', ['-qefc', 'stty cols 180 rows 50; exec homelab ' + command, '/dev/null'], { stdio: ['pipe', 'pipe', 'inherit'] })
-let pending = '', timer
-const waiting = () => { clearTimeout(timer); timer = setTimeout(() => { console.error('\nGave up after 15 minutes waiting for: ' + (rest[0] ?? 'the command to finish')); child.kill() }, 900_000) }
+let pending = '', timer, late = false
+// A command can wait for a whole Deploy once every prompt is answered.
+const waiting = () => {
+  const minutes = Number(process.env.OWNER_MINUTES) || (rest.length ? 15 : 45)
+  clearTimeout(timer)
+  timer = setTimeout(() => { late = true; console.error(`\nGave up after ${minutes} minutes waiting for: ` + (rest[0] ?? 'the command to finish')); child.kill() }, minutes * 60_000)
+}
 waiting()
 child.stdout.setEncoding('utf8')
 child.stdout.on('data', chunk => {
@@ -29,5 +34,7 @@ child.on('close', code => {
   if (rest.length) console.error('Never asked: ' + rest[0])
   process.exitCode = code ?? 1
   if (rest.length) process.exitCode ||= 1
+  // script can report 0 after a kill.
+  if (late) process.exitCode = 124
   child.stdin.destroy()
 })
