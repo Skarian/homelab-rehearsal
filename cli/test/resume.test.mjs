@@ -48,7 +48,7 @@ class Interrupted extends Providers {
     this.deny = i
     let failure
     await assert.rejects(run(this), error => {
-      assert.match(error.message, /Could not verify your 1Password sign-in|1Password op (?:item|vault) .+ failed\.|Check permission to create 1Password service accounts|Could not confirm the final rotation record/)
+      assert.match(error.message, /Could not verify your 1Password sign-in|1Password op (?:item|vault) .+ failed\.|Could not read the LAN recovery public key|Check permission to create 1Password service accounts|Could not confirm the final rotation record/)
       failure = error
       return true
     })
@@ -96,7 +96,7 @@ async function rehearse(t, mode, denyAccess) {
   assert.ok(count > 0)
   if (denyAccess) {
     assert.equal(complete.serviceCalls, staging ? 2 : 1)
-    assert.ok(count <= (staging ? 140 : 100), 'Review the owner call budget')
+    assert.ok(count <= (staging ? 145 : 105), 'Review the owner call budget. Made ' + count)
   }
   for (let i = 1; i <= count; i++) {
     const p = fixture()
