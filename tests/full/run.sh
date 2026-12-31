@@ -101,7 +101,7 @@ network() {
   [[ $(ip address show dev lab0) == *" $lan.2/"* ]] || sudo ip address add $lan.2/24 dev lab0
   [[ -f $work/names ]] || : > "$work/names"
   if ! sudo pkill -0 -F "$work/dnsmasq.pid" 2>/dev/null; then
-    sudo dnsmasq --user=root --pid-file="$work/dnsmasq.pid" --interface=lab0 --bind-interfaces --except-interface=lo --no-hosts \
+    sudo dnsmasq --user=root --pid-file="$work/dnsmasq.pid" --interface=lab0 --bind-interfaces --except-interface=lo --no-hosts --filter-AAAA \
       --addn-hosts="$work/names" --no-resolv --server="$(awk '/^nameserver/ {print $2; exit}' /etc/resolv.conf)" \
       --address=/r2.cloudflarestorage.com/$lan.1 --address=/log.tailscale.com/ --local=/$domain/ --dhcp-leasefile="$work/leases" \
       --dhcp-range=$lan.50,$lan.99,12h --dhcp-host=52:54:00:99:00:01,$lan.50 --dhcp-option=option:dns-server,$lan.1
