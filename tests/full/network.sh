@@ -66,7 +66,7 @@ netidle() {
   if [[ $(grep -E '^[0-9a-f-]{36}$' <<<"$before") == $(grep -E '^[0-9a-f-]{36}$' <<<"$after") ]]; then note 'The host kept running'; else note 'The host REBOOTED'; fi
   beats
   local from=$SECONDS
-  until lab cron >/dev/null; [[ $(inside homelab status --json | jq '[.data.active[] | select(endswith("/offline"))] | length') == 0 ]]; do
+  until lab cron >/dev/null; present; do
     (( SECONDS - from < 1200 )) || { note 'Offline alerts are still open 20 minutes after the network returned'; return 1; }
     sleep 15
   done
