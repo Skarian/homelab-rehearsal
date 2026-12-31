@@ -21,7 +21,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [1, 2, 3, 4, 5, 6, 7, 8]
+        include:
+          - {lane: late-9, stages: prepare activate boot inventory vm guest monitoring alerting dashboards lateboot saved}
+          - {lane: late-10, stages: prepare activate boot inventory vm guest monitoring alerting dashboards lateboot saved}
+          - {lane: late-11, stages: prepare activate boot inventory vm guest monitoring alerting dashboards lateboot saved}
+          - {lane: late-12, stages: prepare activate boot inventory vm guest monitoring alerting dashboards lateboot saved}
     env:
       FULL_PLATFORM: "1"
       FULL_WORK: /home/runner/full/lab
@@ -67,7 +71,7 @@ jobs:
           npm ci --prefix cli
           npm ci --prefix enroll
       - name: Run the whole lab
-        run: bash tests/full/run.sh
+        run: bash tests/full/run.sh ${{ matrix.stages }}
       - name: Copy the logs without credentials
         if: always() && hashFiles('tests/full/run.sh') != ''
         run: |
