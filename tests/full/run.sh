@@ -27,6 +27,12 @@ trap 'echo "FAILED line $LINENO: $BASH_COMMAND" >&2' ERR
 say() { printf '\n== %s %s\n' "$(date -u +%T)" "$*"; usage; }
 # The machine's memory with swap, and the disk that holds the lab, in MiB.
 measure() { echo "$(free -m | awk '/^Mem/ {m=$3} /^Swap/ {print m, $3}') $(df -m --output=used,avail "$work" | tail -1)"; }
+load() {
+  # The second pass of top measures the last five seconds.
+  local busy='cat /proc/loadavg; top -bcn2 -d5 -w200 | awk "/^top/ {n++} n == 2" | sed -n "3p;7,15p"'
+  printf '\n== %s\n' "$(date -u +%T)"; bash -c "$busy"
+  timeout 60 bash -c 'onhost -n "$0"' "$busy" || :
+}
 usage() {
   [[ -s $work/usage ]] || return 0
   measure | awk '{printf "   memory %d MiB, swap %d MiB, disk %d MiB used and %d MiB free.", $1, $2, $3, $4}'
@@ -78,7 +84,7 @@ owner() {
 }
 reads=('Check GitHub, Cloudflare and Tailscale?' y 'Check 1Password vaults and credentials?' y)
 follow() {
-  local id=$1 state want=${2:-success} deadline=$((SECONDS+2700))
+  local id=$1 state want=${2:-success} deadline=$((SECONDS+${3:-2700}))
   while state=$(lab run "$id" | jq -r '.status + " " + (.conclusion // "")') && [[ $state != completed* ]]; do
     (( SECONDS < deadline )) || { echo "Gave up waiting for run $id, which is $state" >&2; lab run "$id" | jq -c '.jobs[] | [.name, .status, .conclusion]'; return 1; }
     sleep 5
@@ -224,7 +230,7 @@ join() {
 }
 stop() {
   sudo pkill -f "^$cache/bin/tailscaled " 2>/dev/null || :
-  for name in headscale pebble challtestsrv monitor; do pkill -F "$work/$name.pid" 2>/dev/null || :; done
+  for name in headscale pebble challtestsrv monitor load; do pkill -F "$work/$name.pid" 2>/dev/null || :; done
   if [[ -f $work/vm/pid ]]; then kill "$(cat "$work/vm/pid")" 2>/dev/null || :; fi
   docker rm -f full-pbs >/dev/null 2>&1 || :
   if [[ -f $work/ns.pid ]]; then sudo kill "$(cat "$work/ns.pid")" 2>/dev/null || :; fi
@@ -299,6 +305,9 @@ prepare() {
   # Sample the whole run, also while a stage waits.
   export -f measure; export work
   daemon monitor bash -c 'while :; do measure >> "$work/usage"; sleep 10; done'
+  # Show what uses the processors, here and on the Proxmox host.
+  export -f load onhost inside; export domain host
+  daemon load bash -c 'while :; do load; sleep 300; done'
   package
   say 'Create the test CA, keys and tools'
   account=$(printf 'a%.0s' {1..32})
@@ -459,7 +468,7 @@ inventory() {
 latest() { find "$work/cli" -name '*.txt' -printf '%T@ %p\n' | sort -n | tail -1 | cut -d' ' -f2; }
 # The owner's own Tailscale SSH session on the host.
 onhost() { inside timeout 1800 ssh -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=15 -o ServerAliveCountMax=8 root@$host.$domain "$@"; }
-answers() { await 600 "the guest agent of VM $1" onhost "qm guest cmd $1 ping 2>/dev/null"; }
+answers() { await "${2:-600}" "the guest agent of VM $1" onhost "qm guest cmd $1 ping 2>/dev/null"; }
 vm() {
   say 'Add the VM from images/README.md and deploy it'
   mkdir -p "$work/config/terraform/hosts"
@@ -592,19 +601,21 @@ updates() {
 
 trusted() {
   local id=$1 role=$2
-  say "Trust the test certificate authorities in the $role VM"
-  answers "$id"
+  # A new platform VM gets its first certificate during the Deploy that creates it.
+  answers "$id" 1500
+  echo "Trust the test certificate authorities in the $role VM"
   onhost qm guest exec "$id" --timeout 300 --pass-stdin 1 -- bash < "$work/trust.sh" | jq -e '.exitcode == 0'
 }
 # Place a VM through the CLI's pull request, then run the same command again.
 feature() {
-  local name=$1 id=$2 role=$3
+  local name=$1 id=$2 role=$3 trust
   say "Turn on $name"
   if [[ -n $role ]]; then
     owner "feature enable $name" 'Check 1Password and your hosts?' y 'Open this pull request on GitHub?' y
-    follow "$(lab merge "$(lab get pulls | jq length)")"
+    trusted "$id" "$role" & trust=$!
+    follow "$(lab merge "$(lab get pulls | jq length)")" success 5400
+    wait $trust
     git -C "$work/config" pull -q
-    trusted "$id" "$role"
   fi
   owner "feature enable $name" 'Check 1Password and your hosts?' y 'Make these changes now?' y
   homelab feature list
