@@ -352,7 +352,7 @@ boot() {
   if [[ -f $work/vm/pid ]]; then kill "$(cat "$work/vm/pid")" 2>/dev/null || :; sleep 2; fi
   rm -rf "$work/vm"; mkdir "$work/vm"
   : > "$work/vm/serial"
-  truncate -s "${FULL_PLATFORM:+3}20G" "$work/vm/os.raw"
+  truncate -s "$((120 + ${#FULL_PLATFORM} * 200))G" "$work/vm/os.raw"
   cp /usr/share/OVMF/OVMF_VARS_4M.ms.fd "$work/vm/vars.fd"
   say 'Boot the installer'
   qemu
@@ -409,6 +409,7 @@ inventory() {
   homelab host devices $host
   say 'Run the USB command that host devices prints'
   local usb
+  onhost true
   usb=$(grep -o "ssh root@.*hardware/usb" "$(latest)")
   inside bash -c "$usb"
   inside bash -c "$usb --output-format json" | jq -e 'type == "array"'
